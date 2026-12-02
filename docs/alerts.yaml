@@ -1,0 +1,24 @@
+# Example thresholds only; calibrate against your actual traffic before enabling.
+groups:
+  - name: gateway
+    rules:
+      - alert: GatewayUsagePersistenceFailed
+        expr: increase(gateway_usage_persist_failed_total[5m]) > 0
+        for: 1m
+        annotations:
+          summary: "Gateway usage persistence failed; inspect usage_persist_failed logs"
+      - alert: GatewayChannelUnavailable
+        expr: gateway_channel_unavailable == 1
+        for: 5m
+        annotations:
+          summary: "Gateway channel remains unavailable or rate-limited"
+      - alert: GatewayUnknownUsageIncreasing
+        expr: sum(rate(gateway_unknown_usage_total[10m])) / clamp_min(sum(rate(gateway_attempts_total[10m])), 0.001) > 0.2
+        for: 10m
+        annotations:
+          summary: "More than 20% of model attempts have unknown usage (example threshold)"
+      - alert: GatewayHeapGrowing
+        expr: delta(gateway_heap_bytes[30m]) > 134217728
+        for: 10m
+        annotations:
+          summary: "Gateway heap grew more than 128 MiB (example threshold)"

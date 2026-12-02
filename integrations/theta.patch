@@ -1,0 +1,135 @@
+diff --git a/README.md b/README.md
+index a17c264..096bfb6 100644
+--- a/README.md
++++ b/README.md
+@@ -94,6 +94,13 @@ theta status                     # 查看当前模型和已配置的服务商
+ 
+ ### OpenAI 兼容接口
+ 
++使用独立 Go 网关的 Codex OAuth 渠道时，设置 `THETA_GATEWAY_URL=http://127.0.0.1:8080/v1`、
++`THETA_GATEWAY_KEY`（网关服务 Key）和可选的 `THETA_GATEWAY_MODEL=codex`（模型别名）。
++该显式配置优先于目录模型选择，不需要在 Theta 中登录上游；OAuth 登录和续期由网关负责。
++这条路径使用 Responses HTTP/SSE、`store=false`、60 秒调用超时和零重试，并传递取消信号。
++网关总超时应小于客户端超时。Codex 不接受输出 Token 上限，Theta 只做本地上下文预算预留。
++取消这条路径时移除 `THETA_GATEWAY_URL` 和 `THETA_GATEWAY_KEY`。
++
+ 在 shell 或项目启动目录的 `.env` 中设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`。使用自定义网关时，再设置 `OPENAI_BASE_URL`，包含服务商要求的路径前缀。模型需支持 Chat Completions 和工具调用，交互对话还需支持流式响应。
+ 
+ 已通过 `/model` 选定的服务商模型优先。运行 `theta model env` 可切回环境变量配置。配置自定义网关后，`OPENAI_API_KEY` 用于该端点。要同时使用模型目录中的 OpenAI 服务，请通过 `theta login openai` 单独配置凭据。
+diff --git a/src/coding-agent/accounts.ts b/src/coding-agent/accounts.ts
+index 80845b0..d8d87ac 100644
+--- a/src/coding-agent/accounts.ts
++++ b/src/coding-agent/accounts.ts
+@@ -6,13 +6,26 @@ import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
+ export type AccountUI = AuthInteraction & { signal: AbortSignal; say(message: string): void };
+ export type Connection =
+   | { type: "catalog"; runtime: ModelRuntime; model: Model<Api> }
+-  | { type: "environment"; model: string; apiKey: string; baseURL?: string };
++  | { type: "environment"; model: string; apiKey: string; baseURL?: string; protocol?: "codex-responses" };
+ 
+ export const accountCommands = ["login", "logout", "model", "providers", "status"] as const;
+ 
+ export function createAccounts(accountDirectory?: string) {
+   const defaultDirectory = join(userInfo().homedir, ".theta");
+   const directory = accountDirectory ?? defaultDirectory;
++  const gatewayURL = process.env.THETA_GATEWAY_URL?.trim();
++  const gatewayKey = process.env.THETA_GATEWAY_KEY?.trim();
++  let gateway: Extract<Connection, { type: "environment" }> | undefined;
++  if (gatewayURL || gatewayKey) {
++    if (!gatewayURL || !gatewayKey) throw new Error("请同时设置 THETA_GATEWAY_URL 和 THETA_GATEWAY_KEY。");
++    const url = new URL(gatewayURL);
++    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
++      || url.pathname.replace(/\/+$/, "") !== "/v1") {
++      throw new Error("THETA_GATEWAY_URL 必须是以 /v1 结尾且不含凭据或查询参数的 HTTP(S) 地址。");
++    }
++    gateway = { type: "environment", model: process.env.THETA_GATEWAY_MODEL?.trim() || "codex",
++      apiKey: gatewayKey, baseURL: gatewayURL, protocol: "codex-responses" };
++  }
+   const { OPENAI_API_KEY, OPENAI_API_BASE, OPENAI_BASE_URL, OPENAI_MODEL } = process.env;
+   const environmentModel = OPENAI_MODEL?.trim();
+   const environmentKey = OPENAI_API_KEY?.trim();
+@@ -49,12 +62,14 @@ export function createAccounts(accountDirectory?: string) {
+   }
+ 
+   function modelLabel(): string {
++    if (gateway) return `${gateway.model} · Go 网关`;
+     const selected = selectedModel();
+     if (selected) return `${selected.provider}/${selected.id}`;
+     return environmentModel && environmentKey ? `${environmentModel} · 环境配置` : "尚未选择模型";
+   }
+ 
+   async function connection(): Promise<Connection> {
++    if (gateway) return gateway;
+     const selected = selectedModel();
+     if (selected) {
+       const models = await runtime();
+diff --git a/src/coding-agent/create-session.ts b/src/coding-agent/create-session.ts
+index b79370d..0d753eb 100644
+--- a/src/coding-agent/create-session.ts
++++ b/src/coding-agent/create-session.ts
+@@ -41,7 +41,7 @@ export async function createSession({
+   const budget = createBudget(tools, config.type === "catalog" ? config.model : undefined, settings);
+   if (beforeTool) hooks.push({ beforeTool });
+   const transport = config.type === "catalog" ? createCatalogIO(config, tools, budget)
+-    : createOpenAIModel(config.model, config.apiKey, tools, budget, config.baseURL);
++    : createOpenAIModel(config.model, config.apiKey, tools, budget, config.baseURL, config.protocol);
+   const model = withBudget(transport, budget, settings.debugContext, log);
+   const agent = new Agent({ model, tools, cwd, hooks, systemPrompt: buildSystemPrompt(tools) });
+   if (filePath !== undefined) {
+diff --git a/src/models/openai-model.ts b/src/models/openai-model.ts
+index 9cf172b..b3d43a3 100644
+--- a/src/models/openai-model.ts
++++ b/src/models/openai-model.ts
+@@ -10,19 +10,29 @@ const argumentObject = z.record(z.string(), z.unknown());
+ 
+ export function createOpenAIModel(
+   modelName: string, apiKey: string, tools: readonly Tool[], budget: Budget, baseURL?: string,
++  protocol?: "codex-responses",
+ ): ModelIO {
+   const options = {
+-    model: modelName, apiKey, configuration: { baseURL }, useResponsesApi: false,
++    model: modelName, apiKey, configuration: { baseURL }, useResponsesApi: protocol === "codex-responses",
++    ...(protocol === "codex-responses" ? { zdrEnabled: true, modelKwargs: { include: ["reasoning.encrypted_content"] } } : {}),
+     maxRetries: 0, timeout: 60_000,
+   };
+-  const chat = new ChatOpenAI({ ...options, maxTokens: budget.outputTokens }).bindTools(
++  // Codex does not accept max_output_tokens. The budget still reserves output
++  // space locally, but cannot impose a server-side output token limit.
++  const chat = new ChatOpenAI({ ...options, maxTokens: protocol ? -1 : budget.outputTokens }).bindTools(
+     tools.map(({ name, description, schema }) => ({ name, description, schema })),
+   );
+-  const summarizer = new ChatOpenAI({ ...options, maxTokens: budget.summaryOutputTokens });
++  const summarizer = new ChatOpenAI({ ...options, maxTokens: protocol ? -1 : budget.summaryOutputTokens });
++  function requireCompleted(metadata: AIMessage["response_metadata"]): void {
++    if (protocol === "codex-responses" && metadata.status !== "completed") {
++      throw new Error(`网关回复未完整结束（状态：${String(metadata.status ?? "缺少终态")}），本轮未提交。`);
++    }
++  }
+   return {
+     async request(messages, signal, onText) {
+       if (!onText) {
+         const response = await chat.invoke(messages, { signal });
++        requireCompleted(response.response_metadata);
+         // 部分兼容服务省略 usage，LangChain 此时仍可能返回缺少计数的用量对象。
+         const usage = response.usage_metadata;
+         return new AIMessage({
+@@ -42,6 +52,8 @@ export function createOpenAIModel(
+       signal.throwIfAborted();
+       if (!full) throw new Error("模型返回了空响应流，本轮未提交。");
+ 
++      requireCompleted(full.response_metadata);
++
+       // LangChain can parse partial JSON while streaming. Only accept the complete argument string.
+       const calls = (full.tool_call_chunks ?? []).map(part => {
+         try {
+@@ -57,7 +69,9 @@ export function createOpenAIModel(
+     },
+ 
+     async summarize(messages, signal) {
+-      return summarizer.invoke(messages, { signal });
++      const summary = await summarizer.invoke(messages, { signal });
++      requireCompleted(summary.response_metadata);
++      return summary;
+     },
+   };
+ }

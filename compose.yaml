@@ -1,0 +1,21 @@
+services:
+  gateway:
+    image: ${GATEWAY_IMAGE:-go-gateway:local}
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:?Set GATEWAY_API_KEY}
+      GATEWAY_READ_KEY: ${GATEWAY_READ_KEY:?Set GATEWAY_READ_KEY}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - oauth-data:/app/data
+    stop_grace_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+volumes:
+  oauth-data:

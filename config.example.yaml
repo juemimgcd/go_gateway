@@ -1,0 +1,33 @@
+# Example only: model availability and API prices require verification for your account.
+server:
+  listen: "127.0.0.1:8080"
+  shutdown: 30s
+limits:
+  requests_per_minute: 60
+  max_inflight: 8
+  request_bytes: 4194304
+  event_bytes: 1048576
+  response_bytes: 16777216
+timeouts:
+  connect: 5s
+  response_headers: 45s
+  stream_idle: 45s
+  downstream_write: 15s
+  total: 55s
+  persist: 3s
+channels:
+  - id: codex
+    protocol: codex
+    base_url: https://chatgpt.com/backend-api
+    credential_file: data/codex.json
+    enabled: true
+    max_inflight: 4
+models:
+  codex:
+    model: gpt-6.1-sol
+    channels: [codex]
+    stream: true
+    tools: true
+    structured_output: false
+    pricing:
+      basis: subscription
