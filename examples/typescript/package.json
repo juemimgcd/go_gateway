@@ -1,0 +1,7 @@
+{
+  "name": "gateway-sdk-example",
+  "private": true,
+  "type": "module",
+  "scripts": {"start": "node --experimental-strip-types client.ts"},
+  "dependencies": {"openai": "5.23.2"}
+}

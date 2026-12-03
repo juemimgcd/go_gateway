@@ -1,60 +1,51 @@
-# 部署、更新与故障处理
+# 部署与运维
 
-## Docker 单实例
+## 启动与升级
 
-1. 复制配置为 `config.yaml`，在容器部署的配置中将 `server.listen` 改为 `:8080`。宿主机 Compose 仍只发布到 `127.0.0.1`。需要内网其他主机接入时明确配置绑定地址和入口访问控制。
-2. 设置 `GATEWAY_API_KEY`、`GATEWAY_READ_KEY`、`DATABASE_URL`。数据库在宿主机时，Docker Desktop 使用 `host.docker.internal`；不要把容器里的 localhost 当成宿主机。
-3. 构建并保留具体版本标签，例如：
+宿主机原生配置使用 config.example.yaml，默认监听 127.0.0.1:8080。Compose 使用 config.container.yaml，容器内监听 :8080，宿主发布 127.0.0.1:8080。修改容器配置中的占位模型，并按部署环境注入应用、运维、上游和数据库环境变量。若增加应用或渠道，Compose 的 environment 也要增加相应变量。数据库地址应能从容器访问。
 
 ```sh
-export GATEWAY_IMAGE=go-gateway:2026-12-02
-docker compose build
+export GATEWAY_IMAGE=go-gateway:universal-local
+docker build -t "$GATEWAY_IMAGE" .
+docker compose config -q
 docker compose run --rm gateway check -config /app/config.yaml
-docker compose run --rm gateway migrate
+docker compose run --rm gateway migrate -config /app/config.yaml
+docker compose run --rm gateway check -env -config /app/config.yaml
+docker compose up -d --no-build
 ```
 
-4. 准备使用真实账号时执行一次登录，然后启动：
+运行用户 UID 为 10001。配置只读挂载，镜像包含 CA 和网关二进制。默认 Compose 无 OAuth 卷。跨主机访问应经过 HTTPS 入口，按路由 total 调整代理超时并关闭 SSE 响应缓冲。部署前保存 YAML、镜像 digest 与数据库备份，记录配置 SHA-256。镜像默认将编译输入摘要写入启动日志的 build_version，也可在构建时传入 GATEWAY_BUILD_VERSION。
 
-```sh
-docker compose run --rm gateway login -config /app/config.yaml -channel codex
-docker compose up -d
-docker compose logs --tail 50 gateway
-```
+## 健康和信号
 
-Compose 使用独立命名卷 `oauth-data` 保存 OAuth 文件，由镜像中的 UID 10001 用户写入；避免主机绑定目录的 UID 冲突。登录和服务容器共享该卷。不要执行 `docker compose down -v`，除非明确要删除登录凭据。原 Theta 账号文件不挂载进容器。
-
-示例 Compose 只包含网关，沿用现有 PostgreSQL；不会启动或修改用户其他项目的数据库。OAuth/API Key 均不放入 Git 或镜像。镜像非 root 运行，日志按 10 MiB × 5 个文件轮转。
-
-## 更新与回滚
-
-默认使用维护窗口，单实例不承诺无损发布。
-
-1. 保存当前配置、应用镜像标签/摘要；凭据存储单独保留，不放进配置备份或版本库。
-2. 用新程序运行 `gateway check -config NEW_CONFIG`，确认新模型、渠道和价格。该检查不证明账号可用。
-3. 对数据库迁移进行备份与兼容性检查。当前只有全新工程的 `001_usage.sql`，重复执行安全；不包含对其他已有表结构的自动改造，也没有删除历史记录的 down migration。
-4. 停止旧容器，替换配置和 `GATEWAY_IMAGE` 后启动。`SIGTERM` 先关闭就绪状态，停止接收新调用，等待默认 30 秒；到期取消余下模型请求，再等待每条记录最多 3 秒的统计收尾。Compose 默认 40 秒停止宽限应随这些配置同步调整。
-5. 检查 `/healthz`、鉴权后的 `/readyz`、日志、一次普通模型请求、一次 SSE 和工具调用闭环。
-6. 回滚时停止新版本，恢复上一配置和镜像，保留兼容数据库结构与 OAuth 卷。配置版本是 YAML 内容的 SHA-256，日志和每条请求都可追溯。
-
-本次只演练了本地进程启动、SIGTERM 停止、配置检查、迁移与 Docker 构建；新旧正式镜像切换和真实长流排空未演练。
-
-## 常见故障
-
-| 现象 | 检查与处理 |
+| 信号 | 含义及操作 |
 | --- | --- |
-| `/healthz` 正常但 `/readyz` 返回 503 | 检查凭据文件是否存在、渠道是否启用、渠道是否被 401/403 停用或正在冷却；登录/修复凭据后重启。ready 不执行真实供应商探测。 |
-| 模型请求 401 | 使用网关服务 Key，不是只读 Key，也不是供应商 access token。 |
-| `upstream_request_failed` | 按响应头 X-Request-ID 找日志。日志保留网络错误或 OAuth 状态码、错误码和供应商请求 ID，不记录原始 OAuth 响应。 |
-| OAuth 设备码未启用、超时、被拒绝 | 登录命令返回供应商错误或超时。按照账号设置启用设备码授权，再重新运行 login；当前未实现浏览器回调登录方式。 |
-| OAuth 刷新失败 | 不重放模型请求。凭据暂时不可读、刷新网络故障或等待锁时取消后，后续调用会重新获取凭据。令牌端点明确拒绝凭据时，根据日志错误码重新 login 并重启已停用的渠道。 |
-| HTTP 200 但记录 interrupted | 输出可能在上游断流、总时长、下游写阻塞或客户端取消时中断。禁止将另一次生成接到已有输出后面。 |
-| `usage_persist_failed` | 数据库不可用或表结构不匹配。日志的 record 包含补录所需字段；修复连接/迁移后按 request_id 排查缺失，人工补录时同时写入父请求和 attempts，避免重复。 |
-| Token/费用为空 | 缺少供应商 usage/缓存明细，或订阅模式无可验证账单。空值不等于零。 |
-| 429 | 区分网关入口限额和上游限流。上游 Retry-After 用于渠道冷却，不自动重放这次请求。 |
-| 长流卡住 | 检查 `stream_idle`、`downstream_write`、`total`；若有 Nginx，关闭该路径的响应缓冲。 |
+| /healthz | 进程可响应。无需凭证。 |
+| /readyz | 运维 Key 可读取本地渠道和 drain 状态。满载会拒绝单个请求。暂时 DB 断开时可继续生成，statistics_degraded 会反映已探测的故障。 |
+| gateway_inflight、gateway_active_handlers、gateway_channel_inflight | 分别观察模型调用、含持久化收尾的 Handler、各渠道占用。 |
+| gateway_attempt_outcomes_total、gateway_requests_total | 分别观察渠道尝试与逻辑请求。可与输出延时、429 和渠道冷却对照。 |
+| gateway_unknown_usage_total、gateway_unknown_cost_total | 识别供应商 usage 缺失、价格适用条件不足等情况。 |
+| gateway_usage_persist_failed_total | 按 request_id 检索 usage_persist_failed 结构化日志并核对数据库。 |
 
-`SIGKILL`、OOM 和宿主机故障可能在最终统计记录或失败日志产生前终止进程；这属于当前结束后写库模式的边界。没有后台补偿队列，不承诺财务级完整性。
+Prometheus 规则示例见 [alerts.yaml](alerts.yaml)。示例阈值需要根据实际流量校准。日志与指标不含完整提示、生成正文、原始工具参数或 Key。计数和固定 60 秒 RPM 窗口随进程重启重置。
 
-## 尚未完成的运行验收
+启动时查到 schema 不兼容会报错；运行中收到明确的表或列错误会停止接受新的生成。修复迁移后重启。网络故障导致的查询失败返回 503 或超时 504。请求详情和汇总分别记录查询健康状态；发生故障的那类查询成功后，才清除对应的降级标记。模型输出成功但写库失败时，客户端仍收到本次生成；后续查询只统计保存成功的记录。
 
-真实 OAuth/续期、真实模型工具闭环、慢客户端、超长事件、取消与上游请求计数、熔断半开和受限重试、长期资源观察、跨版本回滚仍需实际验证。不要根据本地编译和启动检查给网关承诺吞吐量或可用性指标。
+## 停止与回滚
+
+1. 发送 SIGTERM，服务先进入 drain，再等待已登记的 Handler。默认 30 秒后取消超时模型请求并关闭连接，随后给持久化收尾留下独立预算。Compose 的 stop_grace_period 为 40 秒。
+2. 回滚前确认旧镜像支持应用隔离、配置 v2 和已升级 schema。恢复该镜像及配套 YAML，保留数据库和持久卷，执行 `docker compose up -d --no-build --force-recreate gateway`。
+3. 检查凭证隔离、正常 JSON/SSE、已存在 run 的读取和跨应用 404。历史成本沿用原快照。
+4. 若只有旧单 Key 镜像可用，先关闭多应用入口，撤下其他应用的所有访问路径，再恢复经确认的单应用配置。共享入口仍开放时保持停机。单实例更新需要维护窗口。
+
+## 统计补录
+
+1. 从 usage_persist_failed 取得原 request_id、application_id、key_id、attempt_no、价格快照和执行结果。确认提交结果不明时先查父表及所有子行。
+2. 对比原始身份、金额与快照。已存在的完整记录保留；确实缺失时，按 store.Save 的列映射，在一个事务内补入父子记录，保留 NULL 与原时间。
+3. 唯一键冲突会回滚整个写入。仅累加 attempt 金额，按币种分别展示。SIGKILL、OOM 或日志丢失可能造成永久缺口。
+
+## 可选 Codex
+
+只有配置了 provider=codex 的渠道才使用 login。凭证类型为 oauth，credentials.file 指向仅服务 UID 可访问的 JSON 文件，渠道 base_url 固定为 https://chatgpt.com/backend-api。显式挂载持久化凭证目录，目录权限 0700，文件 0600。
+
+登录等待设备授权期间，网关可以继续使用原凭证。拿到授权码后，登录与刷新使用同一把文件锁完成令牌交换和凭证保存。刷新前写持久标记。若刷新结果未知、旧凭证被明确拒绝，或刷新已接受但新凭证未能保存，标记会阻止再次使用旧 token。若发生保存错误，先恢复卷权限和剩余空间。恢复时在同一卷上执行 `gateway login -config config.yaml -channel CHANNEL_ID`。登录成功后会保存新凭证并清除标记，运行中的网关会在下一次请求时读取新凭证。保留锁文件。授权和续期依赖实际账号，标准 API Key 渠道可独立运行。

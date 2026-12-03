@@ -63,6 +63,25 @@ index 80845b0..d8d87ac 100644
      const selected = selectedModel();
      if (selected) {
        const models = await runtime();
+diff --git a/src/coding-agent/agent-session.ts b/src/coding-agent/agent-session.ts
+index b855711..de0cbaf 100644
+--- a/src/coding-agent/agent-session.ts
++++ b/src/coding-agent/agent-session.ts
+@@ -1,3 +1,5 @@
++import { randomUUID } from "node:crypto";
++import { runContext } from "../models/run-context.ts";
+ import type { BaseMessage } from "@langchain/core/messages";
+ import type { Budget } from "../models/budget.ts";
+ import { prepareRequestContext } from "./compact.ts";
+@@ -87,7 +89,7 @@ export class AgentSession {
+     try {
+       const position = this.position;
+       if (!position) throw new Error(`会话没有可用的恢复位置：${this.filePath}`);
+-      return await work(position);
++      return await runContext.run(randomUUID(), () => work(position));
+     } finally {
+       this.busy = false;
+     }
 diff --git a/src/coding-agent/create-session.ts b/src/coding-agent/create-session.ts
 index b79370d..0d753eb 100644
 --- a/src/coding-agent/create-session.ts
@@ -77,10 +96,16 @@ index b79370d..0d753eb 100644
    const agent = new Agent({ model, tools, cwd, hooks, systemPrompt: buildSystemPrompt(tools) });
    if (filePath !== undefined) {
 diff --git a/src/models/openai-model.ts b/src/models/openai-model.ts
-index 9cf172b..b3d43a3 100644
+index 9cf172b..fc8522b 100644
 --- a/src/models/openai-model.ts
 +++ b/src/models/openai-model.ts
-@@ -10,19 +10,29 @@ const argumentObject = z.record(z.string(), z.unknown());
+@@ -1,3 +1,5 @@
++import { isDeepStrictEqual } from "node:util";
++import { runContext } from "./run-context.ts";
+ import { AIMessage, type AIMessageChunk } from "@langchain/core/messages";
+ import { ChatOpenAI } from "@langchain/openai";
+ import { z } from "zod";
+@@ -10,30 +12,47 @@ const argumentObject = z.record(z.string(), z.unknown());
  
  export function createOpenAIModel(
    modelName: string, apiKey: string, tools: readonly Tool[], budget: Budget, baseURL?: string,
@@ -100,6 +125,13 @@ index 9cf172b..b3d43a3 100644
    );
 -  const summarizer = new ChatOpenAI({ ...options, maxTokens: budget.summaryOutputTokens });
 +  const summarizer = new ChatOpenAI({ ...options, maxTokens: protocol ? -1 : budget.summaryOutputTokens });
++  function callOptions(signal: AbortSignal) {
++    const id = protocol && runContext.getStore();
++    if (!id) return { signal };
++    // LangChain 1.6 passes outer options to stream and nested SDK options to invoke.
++    const headers = { "X-Run-ID": id };
++    return { signal, headers, options: { headers } };
++  }
 +  function requireCompleted(metadata: AIMessage["response_metadata"]): void {
 +    if (protocol === "codex-responses" && metadata.status !== "completed") {
 +      throw new Error(`网关回复未完整结束（状态：${String(metadata.status ?? "缺少终态")}），本轮未提交。`);
@@ -108,12 +140,26 @@ index 9cf172b..b3d43a3 100644
    return {
      async request(messages, signal, onText) {
        if (!onText) {
-         const response = await chat.invoke(messages, { signal });
+-        const response = await chat.invoke(messages, { signal });
++        const response = await chat.invoke(messages, callOptions(signal));
 +        requireCompleted(response.response_metadata);
          // 部分兼容服务省略 usage，LangChain 此时仍可能返回缺少计数的用量对象。
          const usage = response.usage_metadata;
          return new AIMessage({
-@@ -42,6 +52,8 @@ export function createOpenAIModel(
+-          content: response.content, id: response.id, tool_calls: response.tool_calls,
++          content: protocol ? response.text : response.content, id: response.id, tool_calls: response.tool_calls,
+           invalid_tool_calls: response.invalid_tool_calls, additional_kwargs: response.additional_kwargs,
+           response_metadata: response.response_metadata,
+           usage_metadata: usage?.input_tokens != null && usage.output_tokens != null && usage.total_tokens != null
+             ? usage : undefined,
+         });
+       }
+-      const stream = await chat.stream(messages, { signal });
++      const stream = await chat.stream(messages, callOptions(signal));
+       let full: AIMessageChunk | undefined;
+       for await (const chunk of stream) {
+         if (chunk.text) await onText(chunk.text);
+@@ -42,6 +61,8 @@ export function createOpenAIModel(
        signal.throwIfAborted();
        if (!full) throw new Error("模型返回了空响应流，本轮未提交。");
  
@@ -122,14 +168,219 @@ index 9cf172b..b3d43a3 100644
        // LangChain can parse partial JSON while streaming. Only accept the complete argument string.
        const calls = (full.tool_call_chunks ?? []).map(part => {
          try {
-@@ -57,7 +69,9 @@ export function createOpenAIModel(
+@@ -50,14 +71,42 @@ export function createOpenAIModel(
+           throw new Error(`工具 ${part.name ?? part.index} 的参数不完整或不是对象：${String(cause)}`, { cause });
+         }
+       });
++      if (protocol === "codex-responses") {
++        // Only the completed response authorizes the tool calls assembled from deltas.
++        const output = z.array(z.looseObject({ type: z.string() })).parse(full.response_metadata.output);
++        const confirmed = output.filter(item => item.type === "function_call");
++        const seen = new Set<string>();
++        if (confirmed.length !== calls.length || output.some(item => item.type === "custom_tool_call")) {
++          throw new Error("工具调用与网关终态不一致，本轮未提交。");
++        }
++        for (const [index, item] of confirmed.entries()) {
++          const call = calls[index]!;
++          if (!call.id?.trim() || !call.name.trim() || seen.has(call.id) ||
++              call.id !== item.call_id || call.name !== item.name ||
++              (item.status != null && item.status !== "completed") ||
++              typeof item.arguments !== "string" ||
++              !isDeepStrictEqual(call.args, argumentObject.parse(JSON.parse(item.arguments)))) {
++            throw new Error("工具调用与网关终态不一致，本轮未提交。");
++          }
++          seen.add(call.id);
++        }
++      }
+       return new AIMessage({
+-        content: full.content, tool_calls: calls, id: full.id, additional_kwargs: full.additional_kwargs,
++        content: protocol ? full.text : full.content, tool_calls: calls, id: full.id, additional_kwargs: full.additional_kwargs,
+         response_metadata: full.response_metadata, usage_metadata: full.usage_metadata,
+       });
      },
  
      async summarize(messages, signal) {
 -      return summarizer.invoke(messages, { signal });
-+      const summary = await summarizer.invoke(messages, { signal });
++      const summary = await summarizer.invoke(messages, callOptions(signal));
 +      requireCompleted(summary.response_metadata);
-+      return summary;
++      if (!protocol) return summary;
++      return new AIMessage({
++        content: summary.text, id: summary.id, tool_calls: summary.tool_calls,
++        invalid_tool_calls: summary.invalid_tool_calls, additional_kwargs: summary.additional_kwargs,
++        response_metadata: { ...summary.response_metadata, finish_reason: "stop" },
++        usage_metadata: summary.usage_metadata,
++      });
      },
    };
  }
+diff --git a/src/models/run-context.ts b/src/models/run-context.ts
+new file mode 100644
+index 0000000..0002a67
+--- /dev/null
++++ b/src/models/run-context.ts
+@@ -0,0 +1,3 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++
++export const runContext = new AsyncLocalStorage<string>();
+diff --git a/test/gateway.test.ts b/test/gateway.test.ts
+new file mode 100644
+index 0000000..e3f7147
+--- /dev/null
++++ b/test/gateway.test.ts
+@@ -0,0 +1,156 @@
++import { HumanMessage } from "@langchain/core/messages";
++import { runContext } from "../src/models/run-context.ts";
++import assert from "node:assert/strict";
++import { createServer } from "node:http";
++import { once } from "node:events";
++import { mkdir, readFile } from "node:fs/promises";
++import { join } from "node:path";
++import { workspaceTest } from "./workspace.ts";
++import { createOpenAIModel } from "../src/models/openai-model.ts";
++import { createBudget } from "../src/models/budget.ts";
++import { Agent } from "../src/agent/agent.ts";
++import { AgentSession } from "../src/coding-agent/agent-session.ts";
++import { writeTool } from "../src/coding-agent/tools/write.ts";
++
++workspaceTest("gateway run IDs isolate concurrent streaming and nonstreaming tool loops", async root => {
++  const runs = new Map<string, boolean[]>();
++  const failures: unknown[] = [];
++  let rejected = 0;
++  let brokenStreams = 0;
++  const server = createServer(async (req, res) => {
++    try {
++      const chunks = [];
++      for await (const b of req) chunks.push(b);
++      const body = JSON.parse(Buffer.concat(chunks).toString());
++      const id = req.headers["x-run-id"];
++      assert.equal(typeof id, "string");
++      assert.match(String(id), /^[0-9a-f-]{36}$/);
++      if (String(id) === "00000000-0000-4000-a000-000000000000") {
++        rejected++;
++        res.writeHead(500, {"Content-Type":"application/json"});
++        res.end(JSON.stringify({error:{message:"simulated failure"}}));
++        return;
++      }
++      if (String(id).endsWith("000000000001") || String(id).endsWith("000000000002")) {
++        brokenStreams++;
++        res.writeHead(200, {"Content-Type":"text/event-stream"});
++        const frame = (e: object) => res.write("data: " + JSON.stringify(e) + "\n\n");
++        frame({ type:"response.output_item.added", output_index:0,
++          item:{type:"function_call", call_id:"bad", name:"write", arguments:"{"} });
++        if (String(id).endsWith("000000000001")) {
++          frame({ type:"response.completed", response:{status:"completed", id:"test", output:[]} });
++        }
++        res.end();
++        return;
++      }
++      const mismatch = String(id).match(/0000000000(1[0-6])$/)?.[1];
++      if (mismatch) {
++        const item = { type: "function_call", id: "fc", call_id: "call", name: "write", arguments: '{"a":1,"b":2}' };
++        const terminal = { ...item, arguments: '{ "b": 2, "a": 1 }' };
++        const output = mismatch === "10" ? [] : [terminal];
++        if (mismatch === "11") terminal.call_id = "other";
++        if (mismatch === "12") terminal.name = "other";
++        if (mismatch === "13") terminal.arguments = '{"a":3,"b":2}';
++        if (mismatch === "14") output.push({ ...terminal });
++        res.writeHead(200, { "Content-Type": "text/event-stream" });
++        const send = (e: object) => res.write("data: " + JSON.stringify(e) + "\n\n");
++        if (mismatch !== "15") send({ type: "response.output_item.added", output_index: 0, item });
++        if (mismatch === "14") send({ type: "response.output_item.added", output_index: 1, item: {...item, id:"fc2"} });
++        send({type:"response.completed", response:{status:"completed", id:"test", output}});
++        res.end();
++        return;
++      }
++      const calls = runs.get(String(id)) ?? [];
++      runs.set(String(id), calls);
++      const turn = calls.length;
++      calls.push(body.stream);
++      if (turn === 3) {
++        assert.equal(body.stream, false);
++        res.writeHead(200, {"Content-Type":"application/json"});
++        res.end(JSON.stringify({status:"completed", output:[{type:"message",content:[{type:"output_text",text:"summary",annotations:[]}]}]}));
++        return;
++      }
++      assert.ok(turn < 3);
++      assert.equal(body.store, false);
++      assert.deepEqual(body.include, ["reasoning.encrypted_content"]);
++      if (turn) {
++        const last = body.input.findLast((i: {type?: string}) => i.type === "function_call_output");
++        assert.equal(last.call_id, "call_" + (turn - 1));
++        assert.match(last.output, /已写入/);
++        assert.ok(body.input.some((i: { encrypted_content?: string }) => i.encrypted_content === "fixture"));
++      }
++      const args = JSON.stringify({ path: "note.txt", content: String(turn) });
++      const item = turn < 2
++        ? { type: "function_call", id: "fc_" + turn, call_id: "call_" + turn, name: "write", arguments: args }
++        : { type: "message", id: "msg", role: "assistant", content: [{type:"output_text", text:"ok", annotations:[]}] };
++      const reasoning = { type:"reasoning", id:"rs_"+turn, encrypted_content:"fixture", summary:[] };
++      const response = { id:"resp_"+turn, object:"response", status:"completed", output:[reasoning,item] };
++      if (!body.stream) {
++        res.writeHead(200, {"Content-Type":"application/json"});
++        res.end(JSON.stringify(response));
++        return;
++      }
++      res.writeHead(200, {"Content-Type":"text/event-stream"});
++      const send = (event: {type:string; [key:string]:unknown}) => res.write("event: "+event.type+"\ndata: "+JSON.stringify(event)+"\n\n");
++      if (turn < 2) {
++        send({type:"response.output_item.added", output_index:0, item:{...item, arguments:""}});
++        send({type:"response.function_call_arguments.delta", output_index:0, delta:args});
++      } else {
++        send({type:"response.output_text.delta", content_index:0, delta:"ok"});
++      }
++      send({type:"response.completed", response});
++      res.end();
++    } catch (error) {
++      failures.push(error);
++      res.writeHead(400);
++      res.end();
++    }
++  });
++  server.listen(0, "127.0.0.1");
++  await once(server, "listening");
++  try {
++    const addr = server.address();
++    assert.ok(addr && typeof addr !== "string");
++    const tools = [writeTool];
++    const budget = createBudget(tools);
++    const model = createOpenAIModel("m", "local", tools, budget, "http://127.0.0.1:"+addr.port+"/v1", "codex-responses");
++    const tasks = (["complete","stream"] as const).map(async mode => {
++      const cwd = join(root, mode);
++      await mkdir(cwd);
++      const agent = new Agent({ model, tools, cwd, systemPrompt:"local tool check" });
++      const session = await AgentSession.create(agent, cwd, model, budget);
++      const result = await session.prompt("write twice", mode);
++      assert.equal(result.status, "completed");
++      assert.equal(await readFile(join(cwd, "note.txt"), "utf8"), "1");
++    });
++    const results = await Promise.allSettled(tasks);
++    assert.deepEqual(failures, []);
++    for (const result of results) if (result.status === "rejected") throw result.reason;
++    assert.deepEqual([...runs.values()].sort(), [[false,false,false],[true,true,true]]);
++    for (const id of runs.keys()) {
++      const summary = await runContext.run(id, () => model.summarize([new HumanMessage("summary")], new AbortController().signal));
++      assert.equal(summary.content, "summary");
++      assert.equal(summary.response_metadata.finish_reason, "stop");
++      assert.equal(runs.get(id)?.length, 4);
++    }
++    await assert.rejects(runContext.run("00000000-0000-4000-a000-000000000000", () =>
++      model.request([new HumanMessage("failure")], new AbortController().signal)));
++    assert.equal(rejected, 1);
++    for (const suffix of ["1","2"]) {
++      const id = "00000000-0000-4000-a000-00000000000" + suffix;
++      await assert.rejects(runContext.run(id, () =>
++        model.request([new HumanMessage("incomplete")], new AbortController().signal, async () => {})),
++        suffix === "1" ? /参数不完整/ : /未完整结束/);
++    }
++    assert.equal(brokenStreams, 2);
++    for (const suffix of ["10","11","12","13","14","15","16"]) {
++      const result = runContext.run("00000000-0000-4000-a000-0000000000" + suffix, () =>
++        model.request([new HumanMessage("verify terminal")], new AbortController().signal, async () => {}));
++      if (suffix === "16") assert.deepEqual((await result).tool_calls?.[0]?.args, {a:1,b:2});
++      else await assert.rejects(result, /工具调用与网关终态不一致/);
++    }
++  } finally {
++    server.close();
++    server.closeAllConnections();
++  }
++});

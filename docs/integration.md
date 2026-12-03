@@ -1,34 +1,30 @@
-# A0：Theta 接入契约
+# 客户端接入
 
-核对日期：2026-12-02。用户指定客户端 `/Users/jquery/ts_files/Theta`，首个上游选择 **OpenAI Codex OAuth**，并明确要求先写好登录代码，不要求用户现在登录。其他供应商采用 API Key。
+配置本机或部署环境提供的 origin、应用 Key 和公开别名。上游 Key 仅由网关加载。OpenAI SDK 的 base URL 包含 /v1；Anthropic SDK 使用 origin 并自行追加 /v1/messages。示例使用配置文件中的三个公开别名，可通过 CHAT_MODEL、RESPONSES_MODEL 和 MESSAGES_MODEL 覆盖。
 
-## 读取到的客户端事实
+```sh
+export GATEWAY_ORIGIN=http://127.0.0.1:8080
+# 在当前环境中提供 DEMO_GATEWAY_KEY
+uv sync --project examples/python --locked --python 3.13
+uv run --project examples/python --locked python examples/python/openai_client.py
+uv run --project examples/python --locked python examples/python/messages_client.py
+npm ci --prefix examples/typescript
+npm start --prefix examples/typescript
+sh examples/http.sh
+```
 
-- Theta commit：`4f145a7a22b87b41fd47506195b8ba83e4bea612`；`package.json` 使用 Bun 1.4.5、`@langchain/openai` 1.6.2、`@earendil-works/pi-ai` 和 pi-coding-agent 1.5.2。
-- `src/models/openai-model.ts` 原环境模式固定 Chat Completions，`maxRetries:0`、60 秒超时、传递 AbortSignal，支持普通和流式工具调用。
-- `src/models/catalog-model.ts` 使用 pi，设置 `maxRetries:0`，但未固定 transport。安装依赖的 Codex 适配器默认为 auto，会走 WebSocket，并存在独立的恢复/回退分支。
-- Codex 适配器请求 `https://chatgpt.com/backend-api/codex/responses`，上游 `stream=true`、`store=false`；需要 Bearer access token、chatgpt-account-id、OpenAI-Beta 等 Header。
-- Theta 代理循环在普通模式也可以接收聚合后的模型消息。工具执行和工具结果回传由原来的 Agent 循环处理。
-- 截至检查时没有默认 Codex 登录记录。本次没有读取或复制现有账号的 token 值，没有执行登录或真实模型请求。
+这些命令连接环境指定的网关，实际渠道可能产生费用。纯 HTTP 示例不带 run ID。带 run 的调用在请求选项里设置 X-Run-ID；同一应用的多个 Key 可以查询该应用已保存的同名任务。字段长度为 1 至 128 字符，可用 ASCII 字母、数字、点、下划线、冒号、连字符。复用 run ID 会产生新的调用。
 
-## 已实现的接入选择
+Python 示例在本地执行有限的示例工具。Chat 保留 assistant 消息及每个 tool_call_id。Responses 回传完整 output items 后用 call_id 添加函数结果。Messages 保留所有内容块并使用 tool_use_id 逐项回传。只有模型完整返回工具请求后才执行工具。应用负责检查工具名称、参数和权限。含加密或签名推理项的模型需要配置已验收的单候选路由。在 Responses 路由和候选都启用 `reasoning_passthrough` 后，设置 `RESPONSES_REASONING=1` 运行 Python 示例；示例会显式请求 `reasoning.encrypted_content`，并在下一轮回传加密推理项。
 
-1. Go 网关独立执行设备码授权、令牌交换、持久化与刷新，沿用相同 Codex OAuth 协议和账号类型，不共享 Theta 凭据文件。
-2. Theta 补丁显式增加网关环境变量路径，使用现有 LangChain Responses 客户端。服务 Key 不伪装成 JWT，也不会传到供应商。
-3. HTTP/SSE 原生 Responses；不启用 WebSocket，不跨协议翻译成 Chat Completions。非流式仅收集 Responses 的终态对象。
-4. 客户端请求中保留工具调用、工具结果、reasoning.encrypted_content。结构化输出暂不开启；无内置收费工具。真实工具闭环仍待供应商验收。
-5. 客户端 60 秒、网关默认 55 秒总超时；请求取消向上游传播。任务剩余预算由 Theta 的 AbortSignal 表达，未增加新的任务调度层。
-6. 示例模型来自本地依赖目录，不是用户账号可用性确认。订阅模式只记录 Token，费用保持 unknown。没有假设订阅按 API 单价结算。
+SDK 示例将重试设为零、超时设为 200 秒，对应默认路由 180 秒。外部客户端可有其他重试策略，每个新 HTTP 调用单独计量。TypeScript 示例响应 SIGINT；`npm start --prefix examples/typescript -- --cancel` 在第一个 SSE 增量后主动取消，适合接入验证。
 
-## 协议实现参考
+原生错误示例可在任意本地 Messages 路由上复核。带未验收版本的请求返回 HTTP 400 和顶层 type=error。返回头 X-Request-ID 可用于关联诊断。
 
-设备码协议和刷新实现依据本次读取的本地安装源码：
+```sh
+curl -i "$GATEWAY_ORIGIN/v1/messages" -H "x-api-key: $DEMO_GATEWAY_KEY" \
+  -H 'anthropic-version: unsupported' -H 'Content-Type: application/json' \
+  -d '{"model":"claude-text","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'
+```
 
-- `Theta/node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-codex.js`
-- `Theta/node_modules/@earendil-works/pi-ai/dist/auth/oauth/device-code.js`
-- `Theta/node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js`
-- `Theta/node_modules/@langchain/openai/dist/chat_models/responses.js`
-
-这些是版本相关的实现证据，不是接口永久稳定性的承诺。升级依赖或供应商协议后重新核对。
-
-HTTP 转发与 deadline 语义参考 [Go ReverseProxy](https://pkg.go.dev/net/http/httputil#ReverseProxy)、[Go HTTP](https://pkg.go.dev/net/http#ResponseController.SetWriteDeadline)；存储使用 [pgxpool](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool)。
+可选的 integrations/theta.patch 对应历史 Theta 基线 4f145a7a22b87b41fd47506195b8ba83e4bea612；历史验证见 docs/history/single-application-validation.md。标准接口不依赖补丁。

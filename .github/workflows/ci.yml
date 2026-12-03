@@ -3,6 +3,16 @@ on: [push, pull_request]
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: localtest
+          POSTGRES_DB: gateway_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://postgres:localtest@localhost:5432/gateway_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -11,6 +21,19 @@ jobs:
           cache: true
       - run: test -z "$(gofmt -l cmd internal migrations)"
       - run: go vet ./...
-      - run: go test -race ./...
-      - run: go build ./cmd/gateway
+      - run: go test -list . ./internal/gateway | grep -Fx TestUniversalAccessAndRouting
+      - run: go test -count=1 ./...
+      - run: go test -race -count=1 ./...
+      - run: go test -tags=integration -list . ./internal/gateway | grep -Fx TestPostgresSnapshotAndRollback
+      - run: go test -tags=integration -race -count=1 -v ./internal/gateway -run '^TestPostgresSnapshotAndRollback$'
+      - run: go test -race -count=10 ./internal/gateway -run 'Test(CircuitEpochAndProbe|CancelAndDrain|StreamWriteDeadline|ConcurrentOAuthRefreshAndCancel)$'
+      - run: go build -o ./bin/gateway ./cmd/gateway
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --project examples/python --python 3.13
+      - run: npm ci --prefix examples/typescript
+      - run: examples/python/.venv/bin/python examples/contracts/run.py ./bin/gateway
+      - run: DEMO_GATEWAY_KEY=mock GATEWAY_ADMIN_READ_KEY=read GATEWAY_DATABASE_URL=mock docker compose config -q
       - run: docker build -t go-gateway:ci .

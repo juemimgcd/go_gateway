@@ -1,33 +1,119 @@
-# Example only: model availability and API prices require verification for your account.
+# Replace placeholder models with models available to the configured upstream accounts.
+config_schema_version: 2
+
 server:
   listen: "127.0.0.1:8080"
+  max_header_bytes: 65536
   shutdown: 30s
+
+database:
+  url_env: GATEWAY_DATABASE_URL
+
+admin:
+  read_key_env: GATEWAY_ADMIN_READ_KEY
+
 limits:
-  requests_per_minute: 60
+  max_active_handlers: 16
   max_inflight: 8
+  requests_per_minute: 120
   request_bytes: 4194304
-  event_bytes: 1048576
-  response_bytes: 16777216
+  json_response_bytes: 16777216
+  sse_event_bytes: 16777216
+  sse_response_bytes: 67108864
+  observer_bytes: 1048576
+
 timeouts:
+  read_headers: 5s
+  request_body: 15s
   connect: 5s
-  response_headers: 45s
-  stream_idle: 45s
+  response_headers: 60s
+  stream_idle: 60s
   downstream_write: 15s
-  total: 55s
+  total: 180s
+  max_total: 600s
   persist: 3s
-channels:
-  - id: codex
-    protocol: codex
-    base_url: https://chatgpt.com/backend-api
-    credential_file: data/codex.json
+
+retry:
+  max_attempts: 2
+  policy: only_proven_not_sent
+
+breaker:
+  consecutive_failures: 3
+  open_for: 30s
+  rate_limit_default_cooldown: 30s
+  rate_limit_max_cooldown: 300s
+
+applications:
+  - id: demo-app
+    allowed_models: [general-chat, general-response, claude-text]
+    limits:
+      max_active_handlers: 8
+      max_inflight: 4
+      requests_per_minute: 60
+
+gateway_keys:
+  - id: demo-main
+    application_id: demo-app
+    secret_env: DEMO_GATEWAY_KEY
     enabled: true
+    scopes: ["inference:invoke", "usage:read"]
+
+channels:
+  - id: openai-main
+    provider: openai_compatible
+    base_url: "https://api.openai.com/v1"
+    enabled: true
+    protocols: [chat_completions, responses]
+    credentials:
+      type: api_key
+      secret_env: OPENAI_UPSTREAM_KEY
     max_inflight: 4
-models:
-  codex:
-    model: gpt-6.1-sol
-    channels: [codex]
-    stream: true
-    tools: true
-    structured_output: false
-    pricing:
-      basis: subscription
+
+  - id: anthropic-main
+    provider: anthropic
+    base_url: "https://api.anthropic.com"
+    enabled: true
+    protocols: [anthropic_messages]
+    credentials:
+      type: api_key
+      secret_env: ANTHROPIC_UPSTREAM_KEY
+    max_inflight: 4
+    protocol_options:
+      allowed_versions: ["2023-06-01"]
+      default_version: "2023-06-01"
+      allowed_betas: []
+
+routes:
+  - model: general-chat
+    protocol: chat_completions
+    capabilities: [text, streaming, function_calling]
+    candidates:
+      - channel: openai-main
+        upstream_model: REPLACE_WITH_VERIFIED_CHAT_MODEL
+        capabilities: [text, streaming, function_calling]
+        pricing_ref: unpriced
+
+  - model: general-response
+    protocol: responses
+    capabilities: [text, streaming, function_calling]
+    total_timeout: 180s
+    state_policy: client_history_only
+    candidates:
+      - channel: openai-main
+        upstream_model: REPLACE_WITH_VERIFIED_RESPONSES_MODEL
+        capabilities: [text, streaming, function_calling]
+        pricing_ref: unpriced
+
+  - model: claude-text
+    protocol: anthropic_messages
+    capabilities: [text, streaming, function_calling]
+    candidates:
+      - channel: anthropic-main
+        upstream_model: REPLACE_WITH_VERIFIED_MESSAGES_MODEL
+        capabilities: [text, streaming, function_calling]
+        pricing_ref: unpriced
+
+pricing_profiles:
+  - id: unpriced
+    version: "1"
+    basis: unpriced

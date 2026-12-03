@@ -3,3 +3,10 @@
 /.env
 /data/
 *.log
+
+.env.*
+*.credentials.json
+*.secret
+/examples/typescript/node_modules/
+/examples/python/.venv/
+__pycache__/

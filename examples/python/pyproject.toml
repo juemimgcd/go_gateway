@@ -1,0 +1,5 @@
+[project]
+name = "gateway-sdk-examples"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+dependencies = ["openai==1.109.1", "anthropic==0.69.0"]

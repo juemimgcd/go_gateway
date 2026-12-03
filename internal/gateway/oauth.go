@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,13 +35,44 @@ var authClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// A writable/shared directory allows another user to substitute the lock or token file.
+func privateDirectory(path string) error {
+	st, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("OAuth directory must be owner-only and owned by the gateway user")
+	}
+	return nil
+}
+func privateFile(path string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		f.Close()
+		return nil, errors.New("OAuth file must be owner-only, regular and owned by the gateway user")
+	}
+	return f, nil
+}
+
 // Login and refresh share an OS lock: rotating a refresh token concurrently can
 // invalidate the newly saved credentials. The kernel releases the lock on exit.
 func credentialLock(ctx context.Context, path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err := privateDirectory(path); err != nil {
+		return nil, err
+	}
+	f, err := privateFile(path+".lock", os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, err
 	}
@@ -62,9 +94,42 @@ func credentialLock(ctx context.Context, path string) (*os.File, error) {
 	}
 }
 
+// A byte in the lock file records an exchange whose result has not been saved.
+// Probes take a shared lock so an ordinary refresh in progress stays available.
+func refreshBlocked(path string) bool {
+	f, err := privateFile(path+".lock", os.O_RDONLY)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		return !errors.Is(err, syscall.EWOULDBLOCK)
+	}
+	st, err := f.Stat()
+	return err != nil || st.Size() != 0
+}
+
+func clearRefreshMarker(lock *os.File) error {
+	if err := lock.Truncate(0); err != nil {
+		return err
+	}
+	return lock.Sync()
+}
+
 func readCredentials(path string) (Credentials, error) {
 	var c Credentials
-	b, err := os.ReadFile(path)
+	if err := privateDirectory(path); err != nil {
+		return c, err
+	}
+	f, err := privateFile(path, os.O_RDONLY)
+	if err != nil {
+		return c, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if len(b) > 1<<20 {
+		return c, errors.New("OAuth file exceeds 1 MiB")
+	}
 	if err != nil {
 		return c, fmt.Errorf("read OAuth credentials; run gateway login: %w", err)
 	}
@@ -101,6 +166,10 @@ func saveCredentials(path string, c Credentials) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
+	return syncDirectory(path)
+}
+
+func syncDirectory(path string) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
@@ -167,11 +236,31 @@ func authPost(ctx context.Context, path, contentType string, body []byte) ([]byt
 }
 
 func exchangeToken(ctx context.Context, form url.Values) (Credentials, error) {
-	form.Set("client_id", clientID)
-	b, _, err := authPost(ctx, "/oauth/token", "application/x-www-form-urlencoded", []byte(form.Encode()))
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return Credentials{}, err
 	}
+	var connection connectionEvidence
+	ctx = httptrace.WithClientTrace(ctx, connection.trace())
+	form.Set("client_id", clientID)
+	b, status, err := authPost(ctx, "/oauth/token", "application/x-www-form-urlencoded", []byte(form.Encode()))
+	var c Credentials
+	if err == nil {
+		c, err = decodeToken(b)
+	}
+	if err != nil {
+		beforeSend := status == 0 && connection.notSent(err)
+		// A lost reply or a server error can follow a committed token rotation.
+		rejected := status == 400 || status == 401 || status == 403 || status == 429
+		if !beforeSend && !rejected {
+			return c, fmt.Errorf("%w: %w", errTokenResultLost, err)
+		}
+	}
+	return c, err
+}
+
+var errTokenResultLost = errors.New("OAuth exchange result unknown or unusable; run gateway login")
+
+func decodeToken(b []byte) (Credentials, error) {
 	var token struct {
 		Access  string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
@@ -208,11 +297,6 @@ func exchangeToken(ctx context.Context, form url.Values) (Credentials, error) {
 func Login(ctx context.Context, path string, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	lock, err := credentialLock(ctx, path)
-	if err != nil {
-		return fmt.Errorf("lock OAuth credentials: %w", err)
-	}
-	defer lock.Close()
 	b, _, err := authPost(ctx, "/api/accounts/deviceauth/usercode", "application/json", []byte(`{"client_id":"`+clientID+`"}`))
 	if err != nil {
 		return err
@@ -261,6 +345,11 @@ func Login(ctx context.Context, path string, out io.Writer) error {
 		if grant.Code == "" || grant.Verifier == "" {
 			return fmt.Errorf("device grant is missing authorization code or verifier")
 		}
+		lock, err := credentialLock(ctx, path)
+		if err != nil {
+			return fmt.Errorf("lock OAuth credentials: %w", err)
+		}
+		defer lock.Close()
 		c, err := exchangeToken(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {grant.Code}, "code_verifier": {grant.Verifier}, "redirect_uri": {authOrigin + "/deviceauth/callback"}})
 		if err != nil {
 			return err
@@ -268,36 +357,71 @@ func Login(ctx context.Context, path string, out io.Writer) error {
 		if err := saveCredentials(path, c); err != nil {
 			return fmt.Errorf("save OAuth credentials: %w", err)
 		}
+		if err := clearRefreshMarker(lock); err != nil {
+			return fmt.Errorf("clear OAuth refresh marker: %w", err)
+		}
 		fmt.Fprintln(out, "Login saved. Credentials are private to this gateway.")
 		return nil
 	}
 }
 
 func channelCredentials(ctx context.Context, ch Channel) (string, string, error) {
+	cred, err := loadChannelCredentials(ctx, ch)
+	return cred.Access, cred.AccountID, err
+}
+
+func loadChannelCredentials(ctx context.Context, ch Channel) (Credentials, error) {
 	if ch.Protocol != "codex" {
 		key := os.Getenv(ch.APIKeyEnv)
 		if key == "" {
-			return "", "", fmt.Errorf("missing environment variable %s", ch.APIKeyEnv)
+			return Credentials{}, fmt.Errorf("missing environment variable %s", ch.APIKeyEnv)
 		}
-		return key, "", nil
+		return Credentials{Access: key}, nil
 	}
 	lock, err := credentialLock(ctx, ch.CredentialFile)
 	if err != nil {
-		return "", "", fmt.Errorf("lock OAuth credentials: %w", err)
+		return Credentials{}, fmt.Errorf("lock OAuth credentials: %w", err)
 	}
 	defer lock.Close()
+	st, err := lock.Stat()
+	if err != nil {
+		return Credentials{}, err
+	}
+	if st.Size() != 0 {
+		return Credentials{}, errors.New("previous OAuth refresh was not committed; run gateway login")
+	}
 	c, err := readCredentials(ch.CredentialFile)
 	if err != nil {
-		return "", "", err
+		return Credentials{}, err
 	}
 	if time.Until(c.Expires) < time.Minute {
+		if err := ctx.Err(); err != nil {
+			return Credentials{}, err
+		}
+		// Persist the marker before consuming the token, while there is still
+		// space to record that retrying the old credential may be unsafe.
+		if _, err := lock.WriteAt([]byte{1}, 0); err != nil {
+			return Credentials{}, errors.Join(fmt.Errorf("mark OAuth refresh: %w", err), clearRefreshMarker(lock))
+		}
+		if err := lock.Sync(); err != nil {
+			return Credentials{}, errors.Join(fmt.Errorf("sync OAuth refresh marker: %w", err), clearRefreshMarker(lock))
+		}
+		if err := syncDirectory(ch.CredentialFile); err != nil {
+			return Credentials{}, errors.Join(fmt.Errorf("sync OAuth lock directory: %w", err), clearRefreshMarker(lock))
+		}
 		c, err = exchangeToken(ctx, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.Refresh}})
 		if err != nil {
-			return "", "", fmt.Errorf("refresh OAuth credentials: %w", err)
+			if !errors.Is(err, errTokenResultLost) && !errors.Is(err, errCredentialRejected) {
+				err = errors.Join(err, clearRefreshMarker(lock))
+			}
+			return Credentials{}, fmt.Errorf("refresh OAuth credentials: %w", err)
 		}
 		if err := saveCredentials(ch.CredentialFile, c); err != nil {
-			return "", "", fmt.Errorf("save refreshed OAuth credentials: %w", err)
+			return Credentials{}, fmt.Errorf("refresh accepted but new credentials could not be saved; run gateway login: %w", err)
+		}
+		if err := clearRefreshMarker(lock); err != nil {
+			return Credentials{}, fmt.Errorf("clear OAuth refresh marker: %w", err)
 		}
 	}
-	return c.Access, c.AccountID, nil
+	return c, nil
 }

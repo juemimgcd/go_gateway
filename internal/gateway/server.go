@@ -3,16 +3,17 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
+
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
 	"net"
 	"net/http"
-	"os"
-	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,79 +21,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
-
-type channelState struct {
-	config     Channel
-	slots      chan struct{}
-	mu         sync.Mutex
-	failures   int
-	until      time.Time
-	generation uint64
-	probe      bool
-	disabled   bool
-}
-
-// The generation identifies the circuit state that admitted a request.
-func (c *channelState) acquire() (uint64, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.disabled || !c.config.Enabled || time.Now().Before(c.until) || c.probe {
-		return 0, false
-	}
-	select {
-	case c.slots <- struct{}{}:
-		c.probe = !c.until.IsZero()
-		return c.generation, true
-	default:
-		return 0, false
-	}
-}
-
-func (c *channelState) release(generation uint64, kind string, retryAfter time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	<-c.slots
-	if kind == "upstream_auth" {
-		c.disabled = true
-		return
-	}
-	if kind == "upstream_rate_limit" {
-		until := time.Now().Add(retryAfter)
-		if until.After(c.until) {
-			c.until = until
-			c.generation++
-			c.probe = false
-		}
-		return
-	}
-	if generation != c.generation {
-		return
-	}
-	probe := c.probe
-	c.probe = false
-	switch kind {
-	case "connect", "upstream_network", "upstream_server", "upstream_response_failed", "upstream_idle", "interrupted":
-		c.failures++
-		if c.failures >= 3 || probe {
-			c.until = time.Now().Add(30 * time.Second)
-			c.generation++
-		}
-	case "", "invalid_request":
-		c.failures = 0
-		c.until = time.Time{}
-		if probe {
-			c.generation++
-		}
-	}
-}
 
 type Server struct {
 	cfg             *Config
-	store           *Store
+	store           usageStore
+	handlers        chan struct{}
+	readers         chan struct{}
+	routed          map[string]bool
 	log             *slog.Logger
-	keys            []string
-	readKey         string
+	identities      []principal
+	readDigest      [32]byte
+	appStates       map[string]*appState
 	channels        map[string]*channelState
 	transport       *http.Transport
 	slots           chan struct{}
@@ -100,35 +41,102 @@ type Server struct {
 	window          time.Time
 	used            int
 	closing         atomic.Bool
-	degraded        atomic.Bool
+	storeStatus     storeHealth
+	schemaFailed    atomic.Bool
 	persistFailures atomic.Uint64
+	unauthorized    atomic.Uint64
+	invalidRequests atomic.Uint64
 	rateRejected    atomic.Uint64
 	metricsMu       sync.Mutex
 	metrics         map[string]*metric
+	latencies       map[string]requestLatency
+	attemptOutcomes map[string]uint64
 	requests        map[string]uint64
 	wg              sync.WaitGroup
 }
 
+// A successful operation clears only failures it can disprove.
+type storeHealth struct {
+	mu                          sync.Mutex
+	base                        string // ok, unavailable, write_failed or schema_incompatible
+	detailFailed, summaryFailed bool
+}
+
+func (h *storeHealth) Store(status string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case status == "ok":
+		h.base, h.detailFailed, h.summaryFailed = "ok", false, false
+	case status == "detail_failed":
+		h.detailFailed = true
+	case status == "summary_failed":
+		h.summaryFailed = true
+	case h.base != "schema_incompatible":
+		h.base = status
+	}
+}
+
+func (h *storeHealth) recovered(operation string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch operation {
+	case "detail_failed":
+		h.detailFailed = false
+	case "summary_failed":
+		h.summaryFailed = false
+	}
+	if h.base == "unavailable" || h.base == operation || (h.base == "query_failed" && operation != "write_failed") {
+		h.base = "ok"
+	}
+}
+
+func (h *storeHealth) Load() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.base == "ok" && (h.detailFailed || h.summaryFailed) {
+		return "query_failed"
+	}
+	return h.base
+}
+
+type requestLatency struct {
+	duration, firstOutput float64
+	calls, outputs        uint64
+}
 type metric struct {
+	unknownCost, notSent, transportComplete             uint64
 	calls, completed, streams, streamCompleted, unknown uint64
 	duration, firstOutput                               float64
 	firstOutputCount                                    uint64
 }
 
-func NewServer(c *Config, store *Store, log *slog.Logger) (*Server, error) {
-	key, readKey := os.Getenv("GATEWAY_API_KEY"), os.Getenv("GATEWAY_READ_KEY")
-	if key == "" || readKey == "" || key == readKey {
-		return nil, fmt.Errorf("set distinct GATEWAY_API_KEY and GATEWAY_READ_KEY")
+func NewServer(c *Config, store usageStore, log *slog.Logger) (*Server, error) {
+	s := &Server{
+		cfg: c, store: store, log: log,
+		handlers: make(chan struct{}, c.Limits.MaxActiveHandlers),
+		readers:  make(chan struct{}, c.Limits.MaxActiveHandlers),
+		slots:    make(chan struct{}, c.Limits.MaxInflight),
+		channels: map[string]*channelState{}, routed: map[string]bool{},
+		latencies: map[string]requestLatency{}, metrics: map[string]*metric{}, requests: map[string]uint64{},
 	}
-	s := &Server{cfg: c, store: store, log: log, keys: []string{key}, readKey: readKey, channels: map[string]*channelState{}, slots: make(chan struct{}, c.Limits.MaxInflight), metrics: map[string]*metric{}, requests: map[string]uint64{}}
-	if old := os.Getenv("GATEWAY_PREVIOUS_API_KEY"); old != "" {
-		if old == readKey {
-			return nil, fmt.Errorf("previous API key must differ from read key")
-		}
-		s.keys = append(s.keys, old)
+	s.storeStatus.Store("ok")
+	s.attemptOutcomes = make(map[string]uint64)
+	if err := s.loadKeys(); err != nil {
+		return nil, err
 	}
 	for _, ch := range c.Channels {
-		s.channels[ch.ID] = &channelState{config: ch, slots: make(chan struct{}, ch.MaxInflight)}
+		s.channels[ch.ID] = &channelState{config: ch, policy: c.Breaker, slots: make(chan struct{}, ch.MaxInflight)}
+	}
+	for _, m := range c.Models {
+		for _, id := range m.Channels {
+			s.routed[id] = true
+		}
+	}
+	for _, m := range c.routeIndex {
+		for _, id := range m.Channels {
+			s.routed[id] = true
+		}
 	}
 	s.transport = http.DefaultTransport.(*http.Transport).Clone()
 	s.transport.DialContext = (&net.Dialer{Timeout: c.Timeouts.Connect, KeepAlive: 30 * time.Second}).DialContext
@@ -139,30 +147,38 @@ func NewServer(c *Config, store *Store, log *slog.Logger) (*Server, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeouts.Persist)
 	defer cancel()
 	if err := store.Ping(ctx); err != nil {
-		s.degraded.Store(true)
+		s.setStoreFailure(err, "unavailable")
+		if s.storeStatus.Load() == "schema_incompatible" {
+			return nil, fmt.Errorf("run gateway migrate: %w", err)
+		}
 		log.Warn("usage_store_unavailable_at_startup", "error", err)
 	}
 	return s, nil
 }
 
+func (s *Server) setStoreFailure(err error, status string) {
+	var pgErr *pgconn.PgError
+	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "42703")) {
+		s.schemaFailed.Store(true)
+		status = "schema_incompatible"
+	}
+	s.storeStatus.Store(status)
+}
+
+func (s *Server) Ready() bool { return s.ready() }
 func (s *Server) ready() bool {
-	if s.closing.Load() {
+	if s.closing.Load() || s.schemaFailed.Load() {
 		return false
 	}
-	for _, ch := range s.channels {
+	for id := range s.routed {
+		ch := s.channels[id]
 		ch.mu.Lock()
-		available := ch.config.Enabled && !ch.disabled && !time.Now().Before(ch.until)
+		available := ch.config.Enabled && !ch.disabled && !time.Now().Before(ch.until) && !time.Now().Before(ch.rateUntil)
 		ch.mu.Unlock()
 		if !available {
 			continue
 		}
-		if ch.config.Protocol == "codex" {
-			// An expired access token is refreshable; availability is checked again
-			// under the credential lock when a generation request starts.
-			if _, err := readCredentials(ch.config.CredentialFile); err != nil {
-				continue
-			}
-		} else if os.Getenv(ch.config.APIKeyEnv) == "" {
+		if !ch.credentialAvailable() {
 			continue
 		}
 		return true
@@ -179,89 +195,161 @@ func (s *Server) Handler() http.Handler {
 		if !ready {
 			status = 503
 		}
-		writeJSON(w, status, map[string]any{"accepting_requests": ready, "statistics_degraded": s.degraded.Load(), "config_version": s.cfg.Version})
+		storeStatus := s.storeStatus.Load()
+		writeJSON(w, status, map[string]any{"accepting_requests": ready, "statistics_status": storeStatus, "statistics_degraded": storeStatus != "ok", "config_version": s.cfg.Version})
 	})))
 	mux.Handle("GET /v1/models", s.auth(false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		models := []map[string]any{}
-		for alias, model := range s.cfg.Models {
-			models = append(models, map[string]any{"id": alias, "object": "model", "owned_by": "gateway", "capabilities": map[string]bool{"stream": model.Stream, "tools": model.Tools, "structured_output": model.StructuredOutput}})
+		aliases := map[string]bool{}
+		for alias := range s.cfg.Models {
+			aliases[alias] = true
+		}
+		for k := range s.cfg.routeIndex {
+			if k.Protocol != "anthropic_messages" {
+				aliases[k.Alias] = true
+			}
+		}
+		for _, alias := range slices.Sorted(maps.Keys(aliases)) {
+			if caller(r).models[alias] {
+				models = append(models, map[string]any{"id": alias, "object": "model", "owned_by": "gateway", "created": 0})
+			}
 		}
 		writeJSON(w, 200, map[string]any{"object": "list", "data": models})
 	})))
-	for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+	for _, path := range []string{"/v1/responses", "/v1/chat/completions", "/v1/messages"} {
 		mux.Handle("POST "+path, s.auth(false, http.HandlerFunc(s.generate)))
 	}
 	mux.Handle("GET /metrics", s.auth(true, http.HandlerFunc(s.prometheus)))
 	mux.Handle("GET /internal/requests/{id}", s.auth(true, http.HandlerFunc(s.requestDetail)))
 	mux.Handle("GET /internal/usage", s.auth(true, http.HandlerFunc(s.summary)))
 	mux.Handle("GET /internal/runs/{run}/usage", s.auth(true, http.HandlerFunc(s.summary)))
-	return mux
-}
-
-func (s *Server) auth(read bool, next http.Handler) http.Handler {
+	mux.Handle("GET /gateway/v1/usage", s.auth(false, http.HandlerFunc(s.summary)))
+	mux.Handle("GET /gateway/v1/requests/{id}", s.auth(false, http.HandlerFunc(s.requestDetail)))
+	mux.Handle("GET /gateway/v1/runs/{run}/usage", s.auth(false, http.HandlerFunc(s.summary)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keys := s.keys
-		if read {
-			keys = []string{s.readKey}
+		// net/http may drain unread bodies even on an early 403, 404 or 405.
+		if r.Body != http.NoBody && s.cfg.Timeouts.RequestBody > 0 {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.cfg.Timeouts.RequestBody))
 		}
-		valid := 0
-		for _, key := range keys {
-			valid |= subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key))
+		w.Header().Set("X-Request-ID", requestID())
+		if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+			w = &messagesWriter{w}
 		}
-		if valid != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(w, 401, "unauthorized", "invalid service key")
+		_, pattern := mux.Handler(r)
+		if pattern == "" || r.Method == "HEAD" {
+			for _, method := range []string{"GET", "POST"} {
+				probe := *r
+				probe.Method = method
+				if _, p := mux.Handler(&probe); p != "" {
+					w.Header().Set("Allow", method)
+					writeError(w, 405, "method_not_allowed", "method not supported")
+					return
+				}
+			}
+			writeError(w, 404, "unsupported_endpoint", "endpoint not supported")
 			return
 		}
-		next.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 	})
 }
-
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
 func writeError(w http.ResponseWriter, status int, kind, message string) {
-	writeJSON(w, status, map[string]any{"error": map[string]string{"type": kind, "message": message}})
+	writeJSON(w, status, errorEnvelope(w, status, kind, message))
 }
 
 func requestID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 
-func (s *Server) begin() bool {
+func (s *Server) enter(app *appState) string {
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
-	if s.closing.Load() {
-		return false
+	if s.closing.Load() || s.schemaFailed.Load() {
+		return "gateway_draining"
+	}
+	if len(s.handlers) == cap(s.handlers) {
+		return "gateway_limit"
+	}
+	if len(app.handlers) == cap(app.handlers) {
+		return "application_limit"
+	}
+	s.handlers <- struct{}{}
+	app.handlers <- struct{}{}
+	s.wg.Add(1)
+	return ""
+}
+func (s *Server) reject(w http.ResponseWriter, r *http.Request, kind string, delay int) {
+	c := http.NewResponseController(w)
+	_ = c.SetReadDeadline(time.Now())
+	_ = c.SetWriteDeadline(time.Now().Add(s.cfg.Timeouts.Write))
+	w.Header().Set("Connection", "close")
+	if delay > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(delay))
+	}
+	if kind == "gateway_draining" {
+		writeError(w, 503, kind, "gateway is draining")
+		return
+	}
+	s.rateRejected.Add(1)
+	writeError(w, 429, kind, "gateway capacity reached")
+}
+func (s *Server) begin(app *appState) (string, int) {
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if s.closing.Load() || s.schemaFailed.Load() {
+		return "gateway_draining", 0
 	}
 	if time.Since(s.window) >= time.Minute {
 		s.window = time.Now()
 		s.used = 0
+		for _, a := range s.appStates {
+			a.used = 0
+		}
 	}
 	if s.used >= s.cfg.Limits.RequestsPerMinute {
-		return false
+		return "gateway_limit", int(math.Ceil(time.Until(s.window.Add(time.Minute)).Seconds()))
 	}
-	select {
-	case s.slots <- struct{}{}:
-		s.used++
-		s.wg.Add(1)
-		return true
-	default:
-		return false
+	if app.used >= app.limits.RPM {
+		return "application_limit", int(math.Ceil(time.Until(s.window.Add(time.Minute)).Seconds()))
 	}
+	if len(s.slots) == cap(s.slots) {
+		return "gateway_limit", 0
+	}
+	if len(app.slots) == cap(app.slots) {
+		return "application_limit", 0
+	}
+	s.slots <- struct{}{}
+	app.slots <- struct{}{}
+	app.used++
+	s.used++
+	return "", 0
 }
 
 func (s *Server) Drain() { s.rateMu.Lock(); s.closing.Store(true); s.rateMu.Unlock() }
 func (s *Server) Wait()  { s.wg.Wait(); s.transport.CloseIdleConnections() }
 
 func (s *Server) persist(r Record, stream bool, firstOutput time.Time) {
-	r.DurationMS = time.Since(r.CreatedAt).Milliseconds()
+	r.EndedAt = time.Now()
+	r.DurationMS = r.EndedAt.Sub(r.CreatedAt).Milliseconds()
+	r.AdapterVersion = "1"
+	r.AttemptCount = len(r.Attempts)
 	s.metricsMu.Lock()
 	s.requests[fmt.Sprintf("model=%q,outcome=%q", r.Alias, r.Outcome)]++
+	latency := s.latencies[r.Alias]
+	latency.calls++
+	latency.duration += float64(r.DurationMS) / 1000
+	if !firstOutput.IsZero() {
+		latency.outputs++
+		latency.firstOutput += firstOutput.Sub(r.CreatedAt).Seconds()
+	}
+	s.latencies[r.Alias] = latency
 	s.metricsMu.Unlock()
 	for _, a := range r.Attempts {
 		s.metricsMu.Lock()
 		key := fmt.Sprintf("model=%q,channel=%q", r.Alias, a.Channel)
+		s.attemptOutcomes[fmt.Sprintf("%s,outcome=%q,error_type=%q", key, a.Outcome, a.ErrorType)]++
 		m := s.metrics[key]
 		if m == nil {
 			m = &metric{}
@@ -272,30 +360,45 @@ func (s *Server) persist(r Record, stream bool, firstOutput time.Time) {
 		if a.Outcome == "completed" {
 			m.completed++
 		}
+		if a.Execution == "not_sent" {
+			m.notSent++
+		}
 		if stream {
 			m.streams++
+			if a.TerminalReceived && r.Transport == "received" {
+				m.transportComplete++
+			}
 			if a.Outcome == "completed" {
 				m.streamCompleted++
 			}
 		}
+		if a.Usage.CostStatus == "unknown" {
+			m.unknownCost++
+		}
 		if a.Usage.Source == "unknown" {
 			m.unknown++
 		}
-		if !firstOutput.IsZero() {
-			m.firstOutput += firstOutput.Sub(r.CreatedAt).Seconds()
+		if a.Number == len(r.Attempts) && !firstOutput.IsZero() {
+			m.firstOutput += float64(a.FirstOutputMS) / 1000
 			m.firstOutputCount++
 		}
 		s.metricsMu.Unlock()
 	}
-	s.log.Info("request_finished", "request_id", r.ID, "run_id", r.RunID, "model", r.Alias, "outcome", r.Outcome, "http_status", r.Status, "duration_ms", r.DurationMS, "attempts", len(r.Attempts))
+	s.log.Info("request_finished", "application_id", r.Application, "key_id", r.Key, "request_id", r.ID, "run_id", r.RunID, "model", r.Alias, "outcome", r.Outcome, "error_type", r.ErrorType, "http_status", r.Status, "duration_ms", r.DurationMS, "attempts", len(r.Attempts))
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeouts.Persist)
 	defer cancel()
 	if err := s.store.Save(ctx, r); err != nil {
-		s.degraded.Store(true)
+		s.setStoreFailure(err, "write_failed")
 		s.persistFailures.Add(1)
-		s.log.Error("usage_persist_failed", "error", err, "record", r)
+		// Provider-specific raw usage extensions are unnecessary for manual cost reconciliation.
+		sanitized := r
+		sanitized.Attempts = slices.Clone(r.Attempts)
+		for i := range sanitized.Attempts {
+			sanitized.Attempts[i].Usage.Raw = nil
+		}
+		s.log.Error("usage_persist_failed", "error", err, "record", sanitized)
 	} else {
-		s.degraded.Store(false)
+		s.storeStatus.recovered("write_failed")
 	}
 }
 
@@ -306,14 +409,38 @@ func (s *Server) requestDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeouts.Persist)
 	defer cancel()
-	data, err := s.store.Request(ctx, r.PathValue("id"))
-	if errors.Is(err, pgx.ErrNoRows) {
+	app := r.URL.Query().Get("application_id")
+	if p := caller(r); p != nil {
+		app = p.app.id
+	}
+	data, err := s.store.Request(ctx, r.PathValue("id"), app)
+	if errors.Is(err, pgx.ErrNoRows) && r.Context().Err() == nil {
+		s.storeStatus.recovered("detail_failed")
 		writeError(w, 404, "not_found", "request not found")
 		return
 	}
-	if err != nil {
-		s.log.Error("usage_query_failed", "error", err)
-		writeError(w, 503, "database_unavailable", "usage store unavailable")
+	if !s.queryReady(w, r.Context(), ctx, err, "detail_failed") {
+		return
+	}
+	if caller(r) != nil {
+		var record Record
+		if err := json.Unmarshal(data, &record); err != nil {
+			writeError(w, 503, "database_unavailable", "invalid usage record")
+			return
+		}
+		attempts := []map[string]any{}
+		for _, a := range record.Attempts {
+			var currency *string
+			if a.Pricing.Currency != "" {
+				currency = &a.Pricing.Currency
+			}
+			attempts = append(attempts, map[string]any{"attempt_no": a.Number, "outcome": a.Outcome, "usage": a.Usage, "currency": currency, "billing_basis": a.Pricing.Basis})
+		}
+		var run *string
+		if record.RunID != "" {
+			run = &record.RunID
+		}
+		writeJSON(w, 200, map[string]any{"request_id": record.ID, "run_id": run, "application_id": record.Application, "key_id": record.Key, "model": record.Alias, "protocol": record.Protocol, "outcome": record.Outcome, "attempts": attempts})
 		return
 	}
 	writeJSON(w, 200, data)
@@ -321,28 +448,37 @@ func (s *Server) requestDetail(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	from, to := time.Now().Add(-24*time.Hour), time.Now()
-	var err error
-	if q.Get("from") != "" {
-		from, err = time.Parse(time.RFC3339, q.Get("from"))
-		if err != nil {
-			writeError(w, 400, "invalid_request", "from must be RFC3339")
-			return
+	run := r.PathValue("run")
+	var from, to *time.Time
+	for key, dest := range map[string]**time.Time{"from": &from, "to": &to} {
+		if raw := q.Get(key); raw != "" {
+			v, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				writeError(w, 400, "invalid_request", key+" must be RFC3339")
+				return
+			}
+			*dest = &v
 		}
 	}
-	if q.Get("to") != "" {
-		to, err = time.Parse(time.RFC3339, q.Get("to"))
-		if err != nil {
-			writeError(w, 400, "invalid_request", "to must be RFC3339")
-			return
+	if run == "" {
+		if to == nil {
+			v := time.Now()
+			to = &v
+		}
+		if from == nil {
+			v := to.Add(-24 * time.Hour)
+			from = &v
 		}
 	}
-	if !to.After(from) || to.Sub(from) > 366*24*time.Hour {
-		writeError(w, 400, "invalid_request", "time range must be positive and at most 366 days")
+	if from != nil && to != nil && (!to.After(*from) || to.Sub(*from) > 366*24*time.Hour) {
+		writeError(w, 400, "invalid_request", "range must be positive and at most 366 days")
 		return
 	}
-	run := r.PathValue("run")
-	for _, value := range []string{q.Get("model"), q.Get("channel"), run} {
+	if run != "" && !runIDPattern.MatchString(run) {
+		writeError(w, 400, "invalid_request", "invalid run ID")
+		return
+	}
+	for _, value := range []string{q.Get("model"), q.Get("channel")} {
 		if value != "" && !identifier.MatchString(value) {
 			writeError(w, 400, "invalid_request", "invalid filter")
 			return
@@ -350,61 +486,67 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeouts.Persist)
 	defer cancel()
-	data, err := s.store.Summarize(ctx, from, to, q.Get("model"), q.Get("channel"), run)
-	if err != nil {
-		s.log.Error("usage_query_failed", "error", err)
-		writeError(w, 503, "database_unavailable", "usage store unavailable")
+	app := q.Get("application_id")
+	if p := caller(r); p != nil {
+		app = p.app.id
+	}
+	if run != "" && app == "" {
+		writeError(w, 400, "invalid_request", "run query requires application_id")
 		return
 	}
-	count, err := s.store.CountRequests(ctx, from, to, q.Get("model"), q.Get("channel"), run)
-	if err != nil {
-		s.log.Error("usage_query_failed", "error", err)
-		writeError(w, 503, "database_unavailable", "usage store unavailable")
+	data, err := s.store.Summarize(ctx, from, to, q.Get("model"), q.Get("channel"), run, app)
+	if !s.queryReady(w, r.Context(), ctx, err, "summary_failed") {
 		return
 	}
-	writeJSON(w, 200, map[string]any{"from": from, "to": to, "requests": count, "saved_records_only": true, "statistics_degraded": s.degraded.Load(), "currencies": data})
+	if run != "" && data.Requests == 0 {
+		writeError(w, 404, "not_found", "run not found")
+		return
+	}
+	writeJSON(w, 200, struct {
+		Totals
+		From     *time.Time `json:"from"`
+		To       *time.Time `json:"to"`
+		Saved    bool       `json:"saved_records_only"`
+		Degraded bool       `json:"statistics_degraded"`
+	}{data, from, to, true, s.storeStatus.Load() != "ok"})
 }
 
-func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	var memory runtime.MemStats
-	runtime.ReadMemStats(&memory)
-	fmt.Fprintf(w, "gateway_heap_bytes %d\ngateway_goroutines %d\n", memory.HeapAlloc, runtime.NumGoroutine())
-	fmt.Fprintf(w, "gateway_inflight %d\ngateway_rate_rejected_total %d\ngateway_usage_persist_failed_total %d\n", len(s.slots), s.rateRejected.Load(), s.persistFailures.Load())
-	if s.degraded.Load() {
-		fmt.Fprintln(w, "gateway_statistics_degraded 1")
-	} else {
-		fmt.Fprintln(w, "gateway_statistics_degraded 0")
+func (s *Server) queryReady(w http.ResponseWriter, caller, query context.Context, err error, operation string) bool {
+	switch {
+	case caller.Err() != nil:
+		return false
+	case err == nil:
+		s.storeStatus.recovered(operation)
+		return true
+	case errors.Is(query.Err(), context.DeadlineExceeded):
+		s.setStoreFailure(err, operation)
+		writeError(w, 504, "database_timeout", "usage query exceeded its deadline")
+	default:
+		s.setStoreFailure(err, operation)
+		s.log.Error("usage_query_failed", "error", err)
+		writeError(w, 503, "database_unavailable", "usage store unavailable")
 	}
-	s.metricsMu.Lock()
-	defer s.metricsMu.Unlock()
-	for labels, count := range s.requests {
-		fmt.Fprintf(w, "gateway_requests_total{%s} %d\n", labels, count)
-	}
-	for labels, m := range s.metrics {
-		for name, value := range map[string]uint64{"attempts_total": m.calls, "completed_total": m.completed, "streams_total": m.streams, "streams_completed_total": m.streamCompleted, "unknown_usage_total": m.unknown, "first_output_seconds_count": m.firstOutputCount} {
-			fmt.Fprintf(w, "gateway_%s{%s} %d\n", name, labels, value)
-		}
-		fmt.Fprintf(w, "gateway_duration_seconds_sum{%s} %g\ngateway_duration_seconds_count{%s} %d\ngateway_first_output_seconds_sum{%s} %g\n", labels, m.duration, labels, m.calls, labels, m.firstOutput)
-	}
-	for id, ch := range s.channels {
-		ch.mu.Lock()
-		open := ch.disabled || time.Now().Before(ch.until)
-		ch.mu.Unlock()
-		value := 0
-		if open {
-			value = 1
-		}
-		fmt.Fprintf(w, "gateway_channel_unavailable{channel=%q} %d\ngateway_channel_inflight{channel=%q} %d\n", id, value, id, len(ch.slots))
-	}
+	return false
 }
 
-func retryDelay(value string) time.Duration {
-	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds >= 0 {
-		return time.Duration(min(seconds, 3600)) * time.Second
+func (b BreakerPolicy) retryDelay(value string) (time.Duration, bool) {
+	fallback, maximum := b.DefaultCooldown, b.MaxCooldown
+	if maximum == 0 {
+		fallback, maximum = time.Minute, time.Hour
+	}
+	value = strings.TrimSpace(value)
+	seconds, err := strconv.ParseUint(value, 10, 64)
+	if errors.Is(err, strconv.ErrRange) && strings.Trim(value, "0123456789") == "" {
+		return maximum, true
+	}
+	if err == nil {
+		if seconds > uint64(maximum/time.Second) {
+			return maximum, true
+		}
+		return time.Duration(seconds) * time.Second, true
 	}
 	if date, err := http.ParseTime(value); err == nil {
-		return min(max(time.Until(date), time.Second), time.Hour)
+		return min(max(time.Until(date), 0), maximum), true
 	}
-	return time.Minute
+	return fallback, false
 }

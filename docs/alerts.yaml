@@ -8,12 +8,12 @@ groups:
         annotations:
           summary: "Gateway usage persistence failed; inspect usage_persist_failed logs"
       - alert: GatewayChannelUnavailable
-        expr: gateway_channel_unavailable == 1
+        expr: (gateway_channel_unavailable == 1) and (gateway_channel_enabled == 1)
         for: 5m
         annotations:
           summary: "Gateway channel remains unavailable or rate-limited"
       - alert: GatewayUnknownUsageIncreasing
-        expr: sum(rate(gateway_unknown_usage_total[10m])) / clamp_min(sum(rate(gateway_attempts_total[10m])), 0.001) > 0.2
+        expr: sum(rate(gateway_unknown_usage_total[10m])) / clamp_min(sum(rate(gateway_attempts_total[10m])) - sum(rate(gateway_not_sent_total[10m])), 0.001) > 0.2
         for: 10m
         annotations:
           summary: "More than 20% of model attempts have unknown usage (example threshold)"
@@ -22,3 +22,8 @@ groups:
         for: 10m
         annotations:
           summary: "Gateway heap grew more than 128 MiB (example threshold)"
+      - alert: GatewayStatisticsDegraded
+        expr: gateway_statistics_degraded == 1
+        for: 2m
+        annotations:
+          summary: "Check database connectivity, schema version and usage_persist_failed logs"
