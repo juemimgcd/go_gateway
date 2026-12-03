@@ -136,6 +136,19 @@ func (s *Server) prepareRequest(w http.ResponseWriter, r *http.Request, start, u
 		writeError(w, 400, "invalid_request", "invalid X-Run-ID")
 		return nil
 	}
+	// Normalize supported nullable SDK parameters before checking route capabilities.
+	var nullable []string
+	switch protocol {
+	case "chat_completions":
+		nullable = []string{"frequency_penalty", "logit_bias", "logprobs", "max_completion_tokens", "max_tokens", "metadata", "n", "presence_penalty", "reasoning_effort", "seed", "stop", "stream", "stream_options", "temperature", "top_logprobs", "top_p"}
+	case "responses", "codex":
+		nullable = []string{"background", "conversation", "include", "instructions", "max_output_tokens", "metadata", "parallel_tool_calls", "previous_response_id", "reasoning", "store", "stream", "temperature", "top_p", "truncation"}
+	}
+	for _, key := range nullable {
+		if string(fields[key]) == "null" {
+			delete(fields, key)
+		}
+	}
 	if err := validateFields(fields, protocol, model); err != nil {
 		writeError(w, 400, "unsupported_capability", err.Error())
 		return nil
@@ -343,6 +356,12 @@ func (s *Server) prepareRequest(w http.ResponseWriter, r *http.Request, start, u
 				kind := rawString(item["type"])
 				switch kind {
 				case "", "message":
+					switch rawString(item["role"]) {
+					case "user", "assistant", "system", "developer":
+					default:
+						writeError(w, 400, "invalid_request", "Responses message requires a valid role")
+						return nil
+					}
 					if !onlyKeys(item, "role", "type", "id", "status", "content", "phase") || item["content"] == nil {
 						writeError(w, 400, "unsupported_capability", "expected full inline message")
 						return nil

@@ -89,6 +89,7 @@ func (c *generationCall) prepareResponse(resp *http.Response, cancel context.Can
 		events := &eventStream{source: bufio.NewReader(observed), observer: o}
 		if o.codex {
 			events.totalLimit = s.cfg.Limits.SSEBytes
+			events.terminalLimit = s.cfg.Limits.CodexTerminalBytes
 			if s.cfg.SchemaVersion != 2 {
 				events.terminalLimit = int(s.cfg.Limits.ResponseBytes)
 			}

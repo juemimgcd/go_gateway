@@ -60,6 +60,9 @@ func (c *Config) compileV2() error {
 	}
 	l := &c.Limits
 	l.EventBytes, l.ResponseBytes = l.SSEEventBytes, l.JSONBytes
+	if l.CodexTerminalBytes < 0 || l.CodexTerminalBytes > 256<<20 || int64(l.CodexTerminalBytes) > l.SSEBytes {
+		return fmt.Errorf("codex_terminal_event_bytes must fit within 256 MiB and sse_response_bytes")
+	}
 	if l.SSEBytes < int64(l.EventBytes) || l.SSEBytes > 1<<30 || l.ObserverBytes < 1 || l.ObserverBytes > l.EventBytes || int64(l.ObserverBytes) > l.JSONBytes {
 		return fmt.Errorf("invalid observer or transport byte limits")
 	}

@@ -5,7 +5,6 @@ import (
 	"maps"
 	"net/http"
 	"runtime"
-	"time"
 )
 
 func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
@@ -47,19 +46,13 @@ func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "gateway_duration_seconds_sum{%s} %g\ngateway_duration_seconds_count{%s} %d\ngateway_first_output_seconds_sum{%s} %g\n", labels, m.duration, labels, m.calls, labels, m.firstOutput)
 	}
 	for id, ch := range s.channels {
-		ch.mu.Lock()
-		open := ch.disabled || !ch.config.Enabled || time.Now().Before(ch.until) || time.Now().Before(ch.rateUntil)
-		ch.mu.Unlock()
-		if !open {
-			open = !ch.credentialAvailable()
-		}
 		enabled := 0
 		if ch.config.Enabled {
 			enabled = 1
 		}
 		fmt.Fprintf(w, "gateway_channel_enabled{channel=%q} %d\n", id, enabled)
 		value := 0
-		if open {
+		if !ch.ready() {
 			value = 1
 		}
 		fmt.Fprintf(w, "gateway_channel_unavailable{channel=%q} %d\ngateway_channel_inflight{channel=%q} %d\n", id, value, id, len(ch.slots))

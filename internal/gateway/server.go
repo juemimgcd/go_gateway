@@ -171,17 +171,9 @@ func (s *Server) ready() bool {
 		return false
 	}
 	for id := range s.routed {
-		ch := s.channels[id]
-		ch.mu.Lock()
-		available := ch.config.Enabled && !ch.disabled && !time.Now().Before(ch.until) && !time.Now().Before(ch.rateUntil)
-		ch.mu.Unlock()
-		if !available {
-			continue
+		if s.channels[id].ready() {
+			return true
 		}
-		if !ch.credentialAvailable() {
-			continue
-		}
-		return true
 	}
 	return false
 }

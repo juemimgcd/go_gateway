@@ -21,11 +21,23 @@ type channelState struct {
 	disabled   bool
 }
 
+func (c *channelState) unavailableLocked() bool {
+	now := time.Now()
+	return c.disabled || !c.config.Enabled || c.probe || now.Before(c.until) || now.Before(c.rateUntil)
+}
+
+func (c *channelState) ready() bool {
+	c.mu.Lock()
+	unavailable := c.unavailableLocked()
+	c.mu.Unlock()
+	return !unavailable && c.credentialAvailable()
+}
+
 // The generation identifies the circuit state that admitted a request.
 func (c *channelState) acquire() (uint64, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.disabled || !c.config.Enabled || time.Now().Before(c.until) || time.Now().Before(c.rateUntil) || c.probe {
+	if c.unavailableLocked() {
 		return 0, "channel_unavailable"
 	}
 	select {

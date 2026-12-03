@@ -48,6 +48,10 @@ func (old Config) ConvertLegacy(application string, previous bool) ([]byte, erro
 		ch := &c.Channels[i]
 		protocol := ch.Protocol
 		if protocol == "codex" {
+			if old.Limits.ResponseBytes != int64(old.Limits.EventBytes) {
+				c.Limits.CodexTerminalBytes = int(old.Limits.ResponseBytes)
+				c.Limits.SSEBytes = max(c.Limits.SSEBytes, old.Limits.ResponseBytes)
+			}
 			ch.Provider = "codex"
 			ch.Credentials.Type = "oauth"
 			ch.Credentials.File = ch.CredentialFile

@@ -16,6 +16,8 @@ bin/gateway check -config config.v2.yaml
 
 转换保留旧配置的 `timeouts.total` 和各项已有超时，并在输出 YAML 前执行与 `gateway check` 相同的结构校验。原来依赖 previous_response_id、conversation 或服务端存储的客户端应先改为完整内联历史。Codex 为单候选可选适配器，配置例外需要在部署前处理。新增 Key 的显式空模型列表表示无模型权限，省略列表表示继承其应用名单。
 
+旧 Codex 配置的 `response_bytes` 与 `event_bytes` 不同时，转换器会将前者写入 `limits.codex_terminal_event_bytes`，并确保全流上限至少能容纳一个终帧。普通事件继续使用原 `event_bytes`。已经转换的部署可以按旧配置补上该字段，再运行 `gateway check`。
+
 ## 迁移数据与启动
 
 ```sh

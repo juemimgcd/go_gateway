@@ -286,10 +286,11 @@ func (o *observer) event(name string, data []byte) string {
 		return o.messageEvent(name, data)
 	}
 	if name == "error" {
-		if !o.chat {
-			o.responseError(data)
+		var envelope struct{ Error json.RawMessage }
+		if json.Unmarshal(data, &envelope) == nil && len(envelope.Error) > 0 && string(envelope.Error) != "null" {
+			o.responseError(envelope.Error)
 		} else {
-			o.outcome = "failed"
+			o.responseError(data)
 		}
 		return ""
 	}
@@ -348,9 +349,7 @@ func (o *observer) event(name string, data []byte) string {
 		return ""
 	}
 	if v.Type == "error" || len(v.Error) > 0 && string(v.Error) != "null" {
-		if o.chat {
-			o.outcome = "failed"
-		} else if len(v.Error) > 0 && string(v.Error) != "null" {
+		if len(v.Error) > 0 && string(v.Error) != "null" {
 			o.responseError(v.Error)
 		} else {
 			o.responseError(data)
@@ -596,7 +595,7 @@ func (o *observer) finish(body []byte) {
 	o.tier = v.Tier
 	o.usage = parseUsage(v.Usage, true)
 	if len(v.Error) > 0 && string(v.Error) != "null" {
-		o.outcome = "failed"
+		o.responseError(v.Error)
 		return
 	}
 	if len(v.Choices) != 1 {

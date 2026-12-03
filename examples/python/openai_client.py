@@ -33,7 +33,7 @@ def chat(stream):
     message = first.choices[0].message
     if first.choices[0].finish_reason != "tool_calls" or not message.tool_calls:
         raise ValueError("expected complete client tool calls")
-    history.append(message.model_dump(exclude_none=True))
+    history.append(message.model_dump(include={"role", "content", "refusal", "tool_calls"}, exclude_none=True))
     for call in message.tool_calls:
         history.append({"role": "tool", "tool_call_id": call.id,
                         "content": tool_result(call.function.name, call.function.arguments)})

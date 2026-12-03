@@ -43,16 +43,17 @@ type Config struct {
 		Shutdown       time.Duration `yaml:"shutdown"`
 	} `yaml:"server"`
 	Limits struct {
-		MaxActiveHandlers int   `yaml:"max_active_handlers"`
-		RequestsPerMinute int   `yaml:"requests_per_minute"`
-		MaxInflight       int   `yaml:"max_inflight"`
-		RequestBytes      int64 `yaml:"request_bytes"`
-		JSONBytes         int64 `yaml:"json_response_bytes"`
-		SSEEventBytes     int   `yaml:"sse_event_bytes"`
-		SSEBytes          int64 `yaml:"sse_response_bytes"`
-		ObserverBytes     int   `yaml:"observer_bytes"`
-		EventBytes        int   `yaml:"event_bytes,omitempty"`
-		ResponseBytes     int64 `yaml:"response_bytes,omitempty"`
+		MaxActiveHandlers  int   `yaml:"max_active_handlers"`
+		RequestsPerMinute  int   `yaml:"requests_per_minute"`
+		MaxInflight        int   `yaml:"max_inflight"`
+		RequestBytes       int64 `yaml:"request_bytes"`
+		JSONBytes          int64 `yaml:"json_response_bytes"`
+		SSEEventBytes      int   `yaml:"sse_event_bytes"`
+		CodexTerminalBytes int   `yaml:"codex_terminal_event_bytes,omitempty"`
+		SSEBytes           int64 `yaml:"sse_response_bytes"`
+		ObserverBytes      int   `yaml:"observer_bytes"`
+		EventBytes         int   `yaml:"event_bytes,omitempty"`
+		ResponseBytes      int64 `yaml:"response_bytes,omitempty"`
 	} `yaml:"limits"`
 	Timeouts struct {
 		ReadHeaders time.Duration `yaml:"read_headers"`
