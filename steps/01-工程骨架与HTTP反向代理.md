@@ -2,17 +2,21 @@
 
 从空目录开始，在本机启动两个 Go 进程。你把一句话发给 8080 端口的网关，18081 端口的模拟模型服务会读到它，再经网关把它回给你。关掉模拟服务重试，网关仍能通过存活检查，但同一条对话请求会得到 502。写完这一章，你应该能指出这两个响应各由谁产生。
 
-## 七步学习路线
+## 请求怎么走，这一步改哪里
 
-1. [工程骨架与 HTTP 反向代理](01-工程骨架与HTTP反向代理.md)（本章）
-2. [配置管理与应用鉴权](02-配置管理与应用鉴权.md)
-3. [多渠道管理与模型路由](03-多渠道管理与模型路由.md)
-4. [多协议适配与 SSE 流式转发](04-多协议适配与SSE流式转发.md)
-5. [限流与熔断及故障处理](05-限流与熔断及故障处理.md)
-6. [Token 计量与成本持久化](06-Token计量与成本持久化.md)
-7. [网关可观测性与生产部署](07-网关可观测性与生产部署.md)
+**先跟一条请求。** 在浏览器打开 `/healthz`，`Server.Handler` 匹配路径，直接用 `writeJSON` 回 200。换成 `POST /v1/chat/completions`，同一个 Handler 把请求交给 `generate`。它先让 `readChat` 读入并校验正文，再用 `s.client.Do(out)` 把正文发给模拟供应商，最后把检查过的 JSON 写回客户端。
 
-本次供审阅的是第 1 章，第 2～7 章的链接预留给后续文档。
+**这一步把代码放在哪里？** 想象你在 Java 里给 Controller 加两个接口。健康检查可以当场返回；聊天接口还需要调用外部服务。这里 `server.go` 管方法和路径，`request.go` 管入参，`proxy.go` 管调用上游和回写。启动时，`main.go` 创建一个 `Server`，把它的 Handler 交给 HTTP 服务。这三个文件都声明了 `package gateway`，所以定义在 `proxy.go` 的 `func (s *Server) generate` 就是同一个 `Server` 的方法。
+
+**动手时分两次接线。** 先做到 1.04，亲手拿到健康检查的 200。再写 2.01 和 2.02 的校验和转发，最后在 2.03 把聊天分支接回同一个 Handler。这样你每次只追一个入口。
+
+## 按职责动手写
+
+| 动手顺序与职责 | 要完成的功能 | 按顺序打开的文件 |
+| --- | --- | --- |
+| 1. 启动入口与路由 | 让网关监听本机，先接通存活检查 | [go.mod](#f-1-1)、[errors.go](#f-1-2)、[server.go](#f-1-3)、[cmd/gateway/main.go](#f-1-4) |
+| 2. 请求校验与上游调用 | 检查请求，调用固定上游，把结果写回客户端 | [request.go](#f-2-1)、[proxy.go](#f-2-2)、[接入聊天路由](#f-2-3) |
+| 3. 模拟上游与验收 | 提供一个可观察的上游，再用测试核对两侧的 HTTP 报文 | [cmd/mockupstream/main.go](#f-3-1)、[proxy_test.go](#f-3-2) |
 
 ## 本步完成后的项目文件树
 
@@ -29,23 +33,15 @@ go-gateway-practice/
 └── internal/
     └── gateway/
         ├── errors.go                 # 本步新增 · 1.02
-        ├── server.go                 # 本步新增 · 1.03
+        ├── server.go                 # 1.03 新增，2.03 接入聊天路由
         ├── request.go                # 本步新增 · 2.01
         ├── proxy.go                  # 本步新增 · 2.02
         └── proxy_test.go             # 本步新增 · 3.02
 ```
 
-## 今天写哪些文件
-
-| 顺序 | 要完成的功能 | 文件（按书写顺序） |
-| --- | --- | --- |
-| 1 | 让网关监听本机，区分存活检查、对话和错误路径 | [go.mod](#f-1-1)、[errors.go](#f-1-2)、[server.go](#f-1-3)、[cmd/gateway/main.go](#f-1-4) |
-| 2 | 检查请求，调用固定上游，把结果写回客户端 | [request.go](#f-2-1)、[proxy.go](#f-2-2) |
-| 3 | 提供一个可观察的上游，再用测试核对两侧的 HTTP 报文 | [cmd/mockupstream/main.go](#f-3-1)、[proxy_test.go](#f-3-2) |
-
 ## 1. 让网关接住请求
 
-在 `go_gateway` 的**上一级目录**执行以下命令。之后三个终端都以 `go-gateway-practice` 为工作目录。先写这一节的路由和入口，补完 2.02 的 `generate` 方法就可以编译网关。
+在 `go_gateway` 的**上一级目录**执行以下命令。之后三个终端都以 `go-gateway-practice` 为工作目录。这一节先把健康检查跑通，聊天路由在 2.03 接入。
 
 ```sh
 go version
@@ -97,7 +93,7 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 
 ### 1.03　新增 `internal/gateway/server.go`
 
-`Server` 保存启动时确定的上游地址和出站客户端。两个端点都由同一个 Handler 分发。方法不匹配时设置 `Allow`，这样收到 405 的客户端能知道该用什么方法。
+`Server` 保存启动时确定的上游地址和出站客户端。先在 Handler 里实现健康检查和未知路径分支，预留的 `chatPath` 常量在下一节使用。方法不匹配时设置 `Allow`，这样收到 405 的客户端能知道该用什么方法。
 
 ```go
 package gateway
@@ -136,13 +132,6 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 			writeJSON(w, 200, map[string]string{"status": "ok"})
-		case chatPath:
-			if r.Method != http.MethodPost {
-				w.Header().Set("Allow", http.MethodPost)
-				writeError(w, 405, "method_not_allowed", "use POST")
-				return
-			}
-			s.generate(w, r)
 		default:
 			writeError(w, 404, "unsupported_endpoint", "endpoint not supported")
 		}
@@ -178,6 +167,8 @@ func main() {
 	log.Fatal(server.ListenAndServe())
 }
 ```
+
+先在练习根目录运行 `go run ./cmd/gateway`，另开一个终端执行 `curl -i http://127.0.0.1:8080/healthz`。看到 HTTP 200 和 `{"status":"ok"}`，说明从进程入口到 Handler 的路径已通。用 Ctrl-C 停掉这个网关，再继续写转发。
 
 ## 2. 完成一次 Chat 转发
 
@@ -346,6 +337,22 @@ func writeTransportError(w http.ResponseWriter, r *http.Request, err error) {
 ```
 
 多读的 **1 字节**用来区分“响应恰好达到上限”和“响应超过上限”。若只读 16 MiB，无法区分这两种情况。成功分支只把解析过的 `Content-Type` 写回客户端。供应商的错误正文、Cookie 和重定向地址都可能含有只该留在上游的信息，因此网关自己生成错误 JSON。
+
+<a id="f-2-3"></a>
+
+### 2.03　把聊天路由接回 `internal/gateway/server.go`
+
+现在 `generate` 已经写好。在 1.03 的 `switch r.URL.Path` 中，把下面的分支插在 `default:` 前面。执行 `go build ./cmd/gateway` 就能检查路由是否接上。接下来用模拟上游验证完整请求。
+
+```go
+		case chatPath:
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				writeError(w, 405, "method_not_allowed", "use POST")
+				return
+			}
+			s.generate(w, r)
+```
 
 ## 3. 用模拟模型服务观察两端
 
@@ -601,3 +608,13 @@ curl -sS -i "$origin/healthz"
 - [ ] 亲手观察到方法错误的 405、供应商限流的 429，以及关闭上游后的 502，并能说明 `/healthz` 为什么仍为 200。
 
 下一步：[配置管理与应用鉴权](02-配置管理与应用鉴权.md)。届时从固定地址和匿名调用出发，把上游配置与调用方身份接入这条已跑通的请求链路。
+
+## 七步学习路线
+
+1. [工程骨架与 HTTP 反向代理](01-工程骨架与HTTP反向代理.md)（本章）
+2. [配置管理与应用鉴权](02-配置管理与应用鉴权.md)
+3. [多渠道管理与模型路由](03-多渠道管理与模型路由.md)
+4. [多协议适配与 SSE 流式转发](04-多协议适配与SSE流式转发.md)
+5. [限流与熔断及故障处理](05-限流与熔断及故障处理.md)
+6. [Token 计量与成本持久化](06-Token计量与成本持久化.md)
+7. [网关可观测性与生产部署](07-网关可观测性与生产部署.md)
